@@ -115,8 +115,17 @@ def _discover_images(source_root: Path) -> list[Path]:
     return images
 
 
-def summarize_gallery_projects(result: dict, projects: list[dict] | None = None) -> list[dict]:
-    """Agrupa el resultado por proyecto para una revisión operativa de la galería."""
+def summarize_gallery_projects(
+    result: dict,
+    projects: list[dict] | None = None,
+    known_names: dict[str, str] | None = None,
+) -> list[dict]:
+    """Agrupa el resultado por proyecto para una revisión operativa de la galería.
+
+    ``known_names`` permite nombrar carpetas de proyectos que existen en los
+    insumos, pero que no quedaron publicados en los datos activos del dashboard.
+    """
+    names = {str(key).strip(): str(value) for key, value in (known_names or {}).items()}
     catalog = {
         str(item.get("project_id", "")).strip(): item
         for item in (projects or [])
@@ -158,12 +167,18 @@ def summarize_gallery_projects(result: dict, projects: list[dict] | None = None)
         elif not aggregate["images"]:
             observation = "Sin imágenes disponibles para la galería."
         elif project_id not in catalog:
-            observation = "La carpeta no coincide con un proyecto del catálogo validado."
+            observation = (
+                "Proyecto no publicado en los datos activos del dashboard; sus fotografías "
+                "se mostrarán cuando el proyecto quede publicado."
+            )
         else:
             observation = "Sin novedades."
         rows.append({
             "project_id": project_id,
-            "project_name": str(project.get("project_name", "Proyecto no identificado")),
+            "project_name": str(
+                project.get("project_name")
+                or (f"{names[project_id]} (no publicado)" if project_id in names else "Proyecto no publicado")
+            ),
             "corporation": str(project.get("corporation", "Sin asignación")),
             "images": int(aggregate["images"]),
             "optimized": int(aggregate["optimized"]),
@@ -269,7 +284,12 @@ def optimize_gallery(
     config: GalleryConfig,
     progress: ProgressCallback | None = None,
 ) -> dict:
-    """Optimiza imágenes nuevas o modificadas y conserva intactas las demás."""
+    """Publica una galería a partir del conjunto de fotografías originales.
+
+    Reutiliza las copias optimizadas de originales sin cambios. Las fotografías
+    que se retiraron de los originales quedan fuera de la nueva galería.
+    La publicación se reemplaza cuando todas las imágenes superan la preparación.
+    """
 
     config.validate()
     source_root = config.source_root.expanduser().resolve()
@@ -296,7 +316,7 @@ def optimize_gallery(
     if backup.exists():
         _remove_tree_with_retries(backup)
     staging.mkdir(parents=False, exist_ok=False)
-    (staging / ".gitkeep").write_text("\n", encoding="utf-8")
+    (staging / ".gitkeep").write_text("\n", encoding="utf-8", newline="\n")
 
     targets: dict[str, str] = {}
     for source in images:

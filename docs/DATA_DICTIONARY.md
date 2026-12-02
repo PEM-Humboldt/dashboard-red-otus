@@ -10,21 +10,29 @@
 - `ALL` identifica una selección consolidada.
 - `interval_minutes = 0` representa datos sin filtro de independencia.
 
+En las vistas y los informes, **Temporada de muestreo** corresponde a
+`subproject_name` normalizado. En los resultados, `event_id`, `selection_event`
+y `metric_event` también identifican temporadas o selecciones de temporadas.
+**Evento de muestreo** corresponde a un despliegue, identificado por
+`deployment_id` dentro del proyecto y por `deployment_key` donde se requiere
+una clave compuesta. `camera_id` identifica el equipo físico. Estos nombres
+técnicos forman parte del esquema de datos.
+
 ## 2. Inventario lógico de la publicación
 
 | Capa | Archivo | Granularidad | Función principal |
 |---|---|---|---|
 | Validada | `fact_observation.parquet` | Una observación publicada | Observaciones y trazabilidad. |
 | Validada | `dim_project.parquet` | Un proyecto | Proyectos e iniciativa. |
-| Validada | `dim_event.parquet` | Un proyecto y evento | Eventos disponibles por proyecto. |
-| Validada | `dim_deployment.parquet` | Un periodo de instalación | Instalaciones y esfuerzo. |
+| Validada | `dim_event.parquet` | Un proyecto y temporada | Temporadas disponibles por proyecto. |
+| Validada | `dim_deployment.parquet` | Un evento de muestreo | Eventos de muestreo y esfuerzo. |
 | Validada | `dim_taxon.parquet` | Un taxón utilizable | Clasificación taxonómica. |
-| Validada | `bridge_deployment_corporation.parquet` | Una relación instalación-corporación | Asignación territorial. |
+| Validada | `bridge_deployment_corporation.parquet` | Una relación evento de muestreo–corporación | Asignación territorial. |
 | Dashboard | `filter_catalog.parquet` | Una combinación de filtros | Opciones válidas de consulta. |
-| Dashboard | `indicator_summary.parquet` | Un alcance, evento e intervalo | Indicadores resumidos. |
-| Dashboard | `species_metrics.parquet` | Una especie, alcance, evento e intervalo | Ranking y métricas por especie. |
-| Dashboard | `activity_hour.parquet` | Una especie, hora, alcance, evento e intervalo | Actividad horaria. |
-| Dashboard | `map_deployment.parquet` | Una instalación | Cámaras y atributos del mapa. |
+| Dashboard | `indicator_summary.parquet` | Un alcance, temporada e intervalo | Indicadores resumidos. |
+| Dashboard | `species_metrics.parquet` | Una especie, alcance, temporada e intervalo | Ranking y métricas por especie. |
+| Dashboard | `activity_hour.parquet` | Una especie, hora, alcance, temporada e intervalo | Actividad horaria. |
+| Dashboard | `map_deployment.parquet` | Un evento de muestreo | Eventos de muestreo y atributos del mapa. |
 
 Los conteos de filas pertenecen a cada ejecución y se consultan en
 `manifest.json`. Esta separación mantiene vigente el diccionario cuando se
@@ -50,22 +58,22 @@ Una fila por proyecto.
 
 ### 3.2 dim_event.parquet
 
-Una fila por combinación de proyecto y evento.
+Una fila por combinación de proyecto y temporada.
 
 | Campo | Descripción |
 |---|---|
 | `project_id` | Proyecto asociado. |
-| `event_id` | Código normalizado del evento. |
+| `event_id` | Código normalizado de la temporada. |
 | `event_year` | Año interpretado desde el código. |
 
 ### 3.3 dim_deployment.parquet
 
-Una fila por periodo de instalación de una cámara.
+Una fila por evento de muestreo (deployment).
 
 | Grupo | Campos principales | Descripción |
 |---|---|---|
 | Identificación | `project_id`, `deployment_id`, `deployment_key` | Claves del proyecto y la instalación. |
-| Evento | `subproject_name` | Evento de muestreo asociado. |
+| Temporada | `subproject_name` | Temporada de muestreo asociada. |
 | Ubicación | `placename`, `longitude`, `latitude`, `Corporacion` | Información espacial. |
 | Periodo declarado | `start_date`, `end_date` | Fechas recibidas en el archivo fuente. |
 | Periodo observado | `observed_min_date`, `observed_max_date` | Extremos encontrados en observaciones. |
@@ -77,7 +85,7 @@ También conserva `bait_type`, `bait_description`, `feature_type`,
 `feature_type_methodology`, `sensor_height`, `height_other`,
 `sensor_orientation`, `orientation_other`, `plot_treatment`,
 `plot_treatment_description`, `detection_distance`, `recorded_by`, `remarks` y
-los metadatos disponibles de cámara y evento.
+los metadatos disponibles de cámara y temporada.
 
 ### 3.4 dim_taxon.parquet
 
@@ -101,7 +109,7 @@ Una fila por observación publicada.
 | Grupo | Campos principales | Descripción |
 |---|---|---|
 | Imagen | `image_id`, `filename`, `location` | Identificación del archivo observado. |
-| Contexto | `project_id`, `deployment_id`, `deployment_key`, `subproject_name` | Proyecto, instalación y evento. |
+| Contexto | `project_id`, `deployment_id`, `deployment_key`, `subproject_name` | Proyecto, evento de muestreo y temporada. |
 | Tiempo | `timestamp`, `timestamp_original`, `photo_datetime` | Valores original y normalizado. |
 | Detección | `is_blank`, `number_of_objects`, `age`, `sex`, `behavior` | Características registradas. |
 | Taxonomía | `sp_binomial`, `wi_taxon_id`, `class`, `order`, `family`, `genus`, `species` | Identificación biológica. |
@@ -118,12 +126,12 @@ usa un tipo temporal y `source_row` un entero.
 
 ### 3.6 bridge_deployment_corporation.parquet
 
-Relación entre instalaciones y corporaciones.
+Relación entre eventos de muestreo y corporaciones.
 
 | Campo | Descripción |
 |---|---|
-| `project_id` | Proyecto de la instalación. |
-| `deployment_id` | Identificador de la instalación. |
+| `project_id` | Proyecto del evento de muestreo. |
+| `deployment_id` | Identificador del evento de muestreo. |
 | `Corporacion` | Corporación resultante de la asignación espacial o manual. |
 
 ## 4. Resultados del dashboard
@@ -136,19 +144,19 @@ Define combinaciones válidas de filtros.
 |---|---|
 | `scope_type` | `global`, `project` o `corporation`. |
 | `scope_id` | Identificador de la entidad o `ALL`. |
-| `event_id` | Evento disponible o `ALL`. |
+| `event_id` | Temporada disponible o `ALL`. |
 
 ### 4.2 indicator_summary.parquet
 
-Una fila por alcance, evento e intervalo de independencia.
+Una fila por alcance, temporada e intervalo de independencia.
 
 | Campo | Descripción |
 |---|---|
-| `event_id` | Evento o consolidado. |
-| `images` | Observaciones incluidas. |
+| `event_id` | Temporada o consolidado. |
+| `images` | Registros válidos incluidos antes del filtro de independencia. |
 | `independent_records` | Registros independientes conservados para el intervalo. |
-| `cameras` | Instalaciones consideradas. |
-| `camera_days` | Suma de días efectivos de instalación. |
+| `cameras` | Eventos de muestreo considerados. |
+| `camera_days` | Suma de días efectivos de instalación, presentada como Trampas/noche. |
 | `species` | Riqueza de especies. |
 | `mammals` | Riqueza de mamíferos. |
 | `birds` | Riqueza de aves. |
@@ -158,12 +166,12 @@ Una fila por alcance, evento e intervalo de independencia.
 
 ### 4.3 species_metrics.parquet
 
-Una fila por especie, alcance, selección, evento e intervalo.
+Una fila por especie, alcance, selección, temporada e intervalo.
 
 | Grupo | Campos |
 |---|---|
 | Ranking | `ranking`, `image_count`, `independent_count` |
-| Taxonomía | `sp_binomial`, `class`, `order`, `family`, `genus`, `species`, `common_name` |
+| Taxonomía | `sp_binomial`, `wi_taxon_id`, `class`, `order`, `family`, `genus`, `species`, `common_name` |
 | Ocupación | `occupancy`, `detected_deployments`, `eligible_deployments` |
 | Frecuencia | `frequency`, `detected_occasions`, `total_occasions` |
 | Diurnalidad | `diurnality`, `day_independent_records`, `independent_records_24h` |
@@ -176,17 +184,17 @@ Distribución horaria de registros independientes.
 | Campo | Descripción |
 |---|---|
 | `sp_binomial` | Especie. |
-| `subproject_name` | Evento de origen. |
+| `subproject_name` | Temporada de origen. |
 | `hour` | Hora entre 0 y 23. |
 | `count` | Registros independientes en la hora. |
 | `ranking` | Posición de la especie. |
-| `selection_event` | Evento solicitado o consolidado. |
+| `selection_event` | Temporada solicitada o selección consolidada. |
 | `scope_type`, `scope_id` | Alcance. |
 | `interval_minutes` | Intervalo aplicado. |
 
 ### 4.5 map_deployment.parquet
 
-Una fila por instalación mostrada en el mapa.
+Una fila por evento de muestreo mostrado en el mapa.
 
 Incluye `project_id`, `deployment_id`, `deployment_key`, `subproject_name`,
 `placename`, `latitude`, `longitude`, `Corporacion`, `deployment_days`, `images`,
@@ -197,17 +205,22 @@ Incluye `project_id`, `deployment_id`, `deployment_key`, `subproject_name`,
 
 ### Registros independientes
 
-Dentro de cada proyecto, evento, instalación y especie, se ordenan los registros por fecha. Se conserva el primero y los siguientes cuya separación frente al último conservado sea igual o superior al intervalo seleccionado.
+Dentro de cada proyecto, temporada, evento de muestreo y especie, se ordenan los registros por fecha. Se conserva el primero y los siguientes cuya separación frente al último conservado sea igual o superior al intervalo seleccionado.
 
 ### Ocupación
 
 ```text
-instalaciones con detección de la especie / instalaciones elegibles
+eventos de muestreo con detección de la especie / eventos de muestreo elegibles
 ```
 
 ### Frecuencia
 
 Cada periodo de instalación se divide en ocasiones consecutivas de siete días (una semana). La última ocasión se conserva aunque tenga menos de siete días.
+
+Para cada especie y temporada, el denominador suma las ocasiones de los
+eventos de muestreo con al menos un registro independiente de esa especie
+dentro de su periodo efectivo. El numerador cuenta en cuántas de esas
+ocasiones se detectó la especie.
 
 ```text
 ocasiones con al menos una detección / ocasiones disponibles
@@ -215,19 +228,24 @@ ocasiones con al menos una detección / ocasiones disponibles
 
 ### Diurnalidad
 
-Para cada día se calcula la proporción de registros independientes entre las 06:00 y las 18:00. El valor publicado corresponde al promedio de esas proporciones diarias.
+Para cada día con registros de la especie se calcula la proporción de registros
+independientes desde las 06:00 inclusive hasta antes de las 18:00. El valor
+publicado corresponde al promedio de esas proporciones diarias.
 
 ### Actividad
 
-Los registros independientes se agrupan por hora del día, especie, evento, alcance e intervalo.
+Los registros independientes se agrupan por hora del día, especie, temporada, alcance e intervalo.
 
 ### Números de Hill
 
-Se calculan a partir de la abundancia relativa de las especies. Los resultados permiten representar riqueza y diversidad efectiva con distinta sensibilidad a las especies dominantes.
+Se calculan a partir de la abundancia relativa de los registros independientes
+por especie. Hill 1, Hill 2 y Hill 3 corresponden a los órdenes `q = 0`,
+`q = 1` y `q = 2`, respectivamente.
 
 ## 6. Calidad y control
 
-Los productos de detalle se almacenan en `processing_reports/`. Son insumos de
+Los productos de detalle se almacenan en `3_output/<ejecución>/reports/` y la copia
+de la publicación activa se conserva en `processing/.state/active_reports/`. Son insumos de
 revisión local y no son necesarios para ejecutar o desplegar el dashboard. El
 manifiesto, en cambio, se conserva en `dashboard/data/` porque la aplicación lo
 valida antes de leer los Parquet.
@@ -258,11 +276,19 @@ y productos. Cada dataset incluye tamaño y SHA-256.
 
 ### project_summary.csv
 
-Presenta una revisión rápida de identificador, nombre, corporación, cámaras, eventos y observaciones por proyecto.
+Presenta el identificador, nombre, corporación y conteos de eventos de muestreo,
+temporadas, especies y registros publicados por proyecto incluido.
+
+### excluded_project_summary.csv
+
+Identifica cada proyecto excluido. Incluye los conteos de archivos
+`images_*.csv`, registros leídos, eventos de muestreo y temporadas declaradas,
+junto con la causa, un ejemplo del valor de origen cuando está disponible y
+el detalle para la revisión.
 
 ### quality_report.json y quality_report.html
 
-El JSON alimenta las pestañas de la GUI e incluye conteos por regla, estado,
+El JSON conserva conteos por regla, estado,
 descripción, resultado, recomendación y ejemplos. El HTML presenta el mismo
 contenido en un reporte navegable, con una muestra estratificada de hasta 1.000
 filas, filtro combinado de estado y situación, búsqueda de texto y comparación

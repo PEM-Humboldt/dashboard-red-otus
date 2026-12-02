@@ -31,19 +31,14 @@ if (!("America/Bogota" %in% tzdb::tzdb_names())) {
   stop("La base de zonas horarias no contiene America/Bogota.", call. = FALSE)
 }
 
-suppressPackageStartupMessages({
+suppressWarnings(suppressPackageStartupMessages({
   library(dplyr)
   library(ggplot2)
   library(leaflet)
   library(plotly)
-})
+}))
 
 rm(.dashboard_function_packages, .dashboard_missing_packages)
-
-# Una ocasión de muestreo corresponde a una semana consecutiva. Esta constante
-# también se replica en el procesamiento Python para mantener ambos cálculos
-# alineados cuando el dashboard debe usar la ruta de cálculo de respaldo.
-OCCASION_WINDOW_DAYS <- 7L
 
 reparar_relaciones_excel <- function(file) {
   #' Elimina relaciones vacías creadas por algunas versiones de openxlsx.
@@ -86,11 +81,30 @@ reparar_relaciones_excel <- function(file) {
   invisible(file)
 }
 
-writeVisualizationWorkbook <- function(sheets, file) {
-  #' Escribe el libro Excel consolidado de las visualizaciones.
+anchos_columnas_excel <- function(data, minimo = 10, maximo = 60) {
+  #' Estima el ancho a partir del encabezado y los valores, dentro de los límites
+  #' indicados. Reserva espacio para el filtro de Excel.
+  vapply(names(data), function(columna) {
+    valores <- data[[columna]]
+    texto <- if (is.numeric(valores)) {
+      # formatC no depende de options(digits), que openxlsx modifica al escribir.
+      decimales <- if (all(is.na(valores) | valores == round(valores))) 0L else 2L
+      formatC(round(valores, 2), format = "f", digits = decimales, big.mark = ".", decimal.mark = ",")
+    } else {
+      as.character(valores)
+    }
+    largo_datos <- suppressWarnings(max(nchar(texto[!is.na(texto)], type = "width"), 0))
+    largo_titulo <- nchar(columna, type = "width") + 5
+    min(max(minimo, largo_titulo, largo_datos + 2), maximo)
+  }, numeric(1), USE.NAMES = FALSE)
+}
+
+writeDashboardWorkbook <- function(sheets, file, parameters = NULL) {
+  #' Escribe un libro Excel homogéneo para las descargas del dashboard.
   #'
-  #' @param sheets Lista nombrada de data frames, uno por hoja.
+  #' @param sheets Lista nombrada de data frames, uno por hoja de datos.
   #' @param file Ruta de salida `.xlsx`.
+  #' @param parameters Data frame con las columnas `Parametro` y `Valor`.
   #' @return Ruta de salida, de forma invisible.
   if (!is.list(sheets) || length(sheets) == 0 || is.null(names(sheets)) ||
       any(!nzchar(names(sheets)))) {
@@ -105,9 +119,67 @@ writeVisualizationWorkbook <- function(sheets, file) {
     }
   })
 
+  sanitizar_texto <- function(data) {
+    for (columna in names(data)) {
+      if (is.character(data[[columna]])) {
+        valores <- data[[columna]]
+        riesgo_formula <- !is.na(valores) & grepl("^[=+@-]", valores)
+        valores[riesgo_formula] <- paste0("'", valores[riesgo_formula])
+        data[[columna]] <- valores
+      }
+    }
+    data
+  }
+
+  sheets <- lapply(sheets, sanitizar_texto)
   workbook <- openxlsx::createWorkbook(creator = "Red OTUS")
-  percent_style <- openxlsx::createStyle(numFmt = "0.00%")
+  # Las celdas conservan sus valores numéricos. Excel aplica los separadores
+  # de su configuración regional y el formato del libro reserva un espacio antes de %.
+  percent_style <- openxlsx::createStyle(numFmt = "0.00\\ %")
+  integer_style <- openxlsx::createStyle(numFmt = "#,##0")
+  decimal_style <- openxlsx::createStyle(numFmt = "#,##0.00")
+  coordinate_style <- openxlsx::createStyle(numFmt = "0.000000")
   datetime_style <- openxlsx::createStyle(numFmt = "yyyy-mm-dd hh:mm:ss")
+  body_style <- openxlsx::createStyle(fontName = "Arial", fontSize = 10)
+  header_style <- openxlsx::createStyle(
+    fontName = "Arial", fontSize = 10, fontColour = "#FFFFFF",
+    fgFill = "#3498DB", textDecoration = "bold", halign = "center", valign = "center"
+  )
+  title_style <- openxlsx::createStyle(
+    fontName = "Arial", fontSize = 14, fontColour = "#1A5490", textDecoration = "bold"
+  )
+  wrapped_style <- openxlsx::createStyle(fontName = "Arial", fontSize = 10, wrapText = TRUE, valign = "top")
+
+  if (!is.null(parameters)) {
+    if (!is.data.frame(parameters) ||
+        !all(c("Parametro", "Valor") %in% names(parameters))) {
+      stop("`parameters` debe contener las columnas Parametro y Valor.", call. = FALSE)
+    }
+    parameters <- sanitizar_texto(parameters[, c("Parametro", "Valor"), drop = FALSE])
+    openxlsx::addWorksheet(workbook, "Parametros", gridLines = FALSE)
+    openxlsx::writeData(workbook, "Parametros", "Parámetros de la descarga", startRow = 1, startCol = 1)
+    openxlsx::addStyle(workbook, "Parametros", title_style, rows = 1, cols = 1)
+    openxlsx::writeDataTable(
+      workbook, "Parametros", parameters,
+      startRow = 3, tableStyle = "TableStyleMedium2", withFilter = FALSE
+    )
+    openxlsx::setColWidths(workbook, "Parametros", cols = 1, widths = 30)
+    openxlsx::setColWidths(workbook, "Parametros", cols = 2, widths = 70)
+    openxlsx::setRowHeights(workbook, "Parametros", rows = 3:(nrow(parameters) + 3), heights = 22)
+    openxlsx::setRowHeights(workbook, "Parametros", rows = nrow(parameters) + 3, heights = 45)
+    openxlsx::addStyle(
+      workbook, "Parametros", body_style,
+      rows = 4:(nrow(parameters) + 3), cols = 1:2, gridExpand = TRUE, stack = TRUE
+    )
+    openxlsx::addStyle(
+      workbook, "Parametros", header_style,
+      rows = 3, cols = 1:2, gridExpand = TRUE, stack = TRUE
+    )
+    openxlsx::addStyle(
+      workbook, "Parametros", wrapped_style,
+      rows = 4:(nrow(parameters) + 3), cols = 2, gridExpand = TRUE, stack = TRUE
+    )
+  }
 
   for (sheet_name in names(sheets)) {
     sheet_data <- sheets[[sheet_name]]
@@ -117,12 +189,69 @@ writeVisualizationWorkbook <- function(sheets, file) {
       tableStyle = "TableStyleMedium2", withFilter = TRUE
     )
     openxlsx::freezePane(workbook, sheet_name, firstRow = TRUE)
-    openxlsx::setColWidths(workbook, sheet_name, cols = seq_along(sheet_data), widths = "auto")
+    openxlsx::setColWidths(
+      workbook, sheet_name, cols = seq_along(sheet_data),
+      widths = anchos_columnas_excel(sheet_data)
+    )
+    openxlsx::addStyle(
+      workbook, sheet_name, body_style,
+      rows = 2:(nrow(sheet_data) + 1), cols = seq_along(sheet_data),
+      gridExpand = TRUE, stack = TRUE
+    )
+    openxlsx::addStyle(
+      workbook, sheet_name, header_style,
+      rows = 1, cols = seq_along(sheet_data), gridExpand = TRUE, stack = TRUE
+    )
 
-    if ("Valor" %in% names(sheet_data)) {
+    percentage_columns <- grep(
+      "^(Ocupaci[oó]n|Frecuencia|Diurnalidad|Valor)$|^(Ocupaci[oó]n|Frecuencia|Diurnalidad) ",
+      names(sheet_data), value = TRUE
+    )
+    integer_columns <- names(sheet_data)[
+      vapply(sheet_data, is.integer, logical(1)) |
+        grepl(
+          "^(Ranking|Im[aá]genes|N[uú]mero im[aá]genes|Registros independientes|Eventos de muestreo|Especies|Mam[ií]feros|Aves|Hora)$",
+          names(sheet_data)
+        )
+    ]
+    # Trampas/noche y días-cámara son conteos de días: se presentan como enteros.
+    integer_columns <- union(
+      integer_columns,
+      grep("^(Trampas/noche|D[ií]as_c[aá]mara)$", names(sheet_data), value = TRUE)
+    )
+    decimal_columns <- grep(
+      "^(Hill [123])$",
+      names(sheet_data), value = TRUE
+    )
+    coordinate_columns <- intersect(c("Latitud", "Longitud"), names(sheet_data))
+    integer_columns <- setdiff(integer_columns, percentage_columns)
+    decimal_columns <- setdiff(decimal_columns, c(percentage_columns, integer_columns, coordinate_columns))
+
+    if (length(percentage_columns) > 0 && nrow(sheet_data) > 0) {
       openxlsx::addStyle(
         workbook, sheet_name, percent_style,
-        rows = 2:(nrow(sheet_data) + 1), cols = match("Valor", names(sheet_data)),
+        rows = 2:(nrow(sheet_data) + 1), cols = match(percentage_columns, names(sheet_data)),
+        gridExpand = TRUE, stack = TRUE
+      )
+    }
+    if (length(integer_columns) > 0 && nrow(sheet_data) > 0) {
+      openxlsx::addStyle(
+        workbook, sheet_name, integer_style,
+        rows = 2:(nrow(sheet_data) + 1), cols = match(integer_columns, names(sheet_data)),
+        gridExpand = TRUE, stack = TRUE
+      )
+    }
+    if (length(decimal_columns) > 0 && nrow(sheet_data) > 0) {
+      openxlsx::addStyle(
+        workbook, sheet_name, decimal_style,
+        rows = 2:(nrow(sheet_data) + 1), cols = match(decimal_columns, names(sheet_data)),
+        gridExpand = TRUE, stack = TRUE
+      )
+    }
+    if (length(coordinate_columns) > 0 && nrow(sheet_data) > 0) {
+      openxlsx::addStyle(
+        workbook, sheet_name, coordinate_style,
+        rows = 2:(nrow(sheet_data) + 1), cols = match(coordinate_columns, names(sheet_data)),
         gridExpand = TRUE, stack = TRUE
       )
     }
@@ -138,6 +267,11 @@ writeVisualizationWorkbook <- function(sheets, file) {
   openxlsx::saveWorkbook(workbook, file, overwrite = TRUE)
   reparar_relaciones_excel(file)
   invisible(file)
+}
+
+writeVisualizationWorkbook <- function(sheets, file, parameters = NULL) {
+  #' Conserva la interfaz histórica para el libro de visualizaciones.
+  writeDashboardWorkbook(sheets, file, parameters = parameters)
 }
 
 # ===============================================================================
@@ -174,156 +308,6 @@ configurar_intervalo_independencia <- function(valor = "30min") {
   configuraciones[[valor]]
 }
 
-memoria_r_mb <- function() {
-  memoria <- gc(verbose = FALSE)
-  round(sum(memoria[, "used"] * c(56, 8)) / 1024^2, 2)
-}
-
-fecha_corte_dashboard <- function() {
-  valor <- getOption("red_otus.fecha_corte", Sys.Date())
-  fecha <- suppressWarnings(as.Date(valor))
-  if (length(fecha) != 1 || is.na(fecha)) Sys.Date() else fecha
-}
-
-depurar_fechas_dashboard <- function(observaciones, deployments, fecha_corte = fecha_corte_dashboard()) {
-  #' Aplica controles temporales sin modificar los archivos Parquet.
-  fecha_corte <- as.Date(fecha_corte)
-  fechas_obs <- suppressWarnings(as.Date(observaciones$photo_datetime))
-  anio_evento <- suppressWarnings(as.integer(sub("_.*$", "", observaciones$subproject_name)))
-  anio_obs <- suppressWarnings(as.integer(format(fechas_obs, "%Y")))
-
-  fecha_invalida <- is.na(fechas_obs)
-  fecha_futura <- !fecha_invalida & fechas_obs > fecha_corte
-  fuera_evento <- !fecha_invalida & !is.na(anio_evento) &
-    (anio_obs < anio_evento - 1L | anio_obs > anio_evento + 1L)
-  excluir_obs <- fecha_invalida | fecha_futura
-
-  inicio <- suppressWarnings(as.Date(deployments$start_date))
-  fin <- suppressWarnings(as.Date(deployments$end_date))
-  orden_invalido <- !is.na(inicio) & !is.na(fin) & fin < inicio
-  inicio_futuro <- !is.na(inicio) & inicio > fecha_corte
-  fin_futuro <- !is.na(fin) & fin > fecha_corte
-  excluir_dep <- orden_invalido | inicio_futuro
-
-  resumen <- c(
-    observaciones_entrada = nrow(observaciones),
-    observaciones_fecha_invalida = sum(fecha_invalida),
-    observaciones_futuras = sum(fecha_futura),
-    observaciones_fuera_evento_advertidas = sum(fuera_evento & !fecha_futura),
-    observaciones_excluidas = sum(excluir_obs),
-    deployments_entrada = nrow(deployments),
-    deployments_orden_invalido = sum(orden_invalido),
-    deployments_inicio_futuro = sum(inicio_futuro),
-    deployments_fin_futuro_acotado = sum(fin_futuro & !excluir_dep),
-    deployments_excluidos = sum(excluir_dep)
-  )
-
-  if (isTRUE(getOption("red_otus.warn_quality", TRUE)) &&
-      (resumen[["observaciones_excluidas"]] > 0 ||
-      resumen[["observaciones_fuera_evento_advertidas"]] > 0 ||
-      resumen[["deployments_excluidos"]] > 0 ||
-      resumen[["deployments_fin_futuro_acotado"]] > 0)) {
-    warning(
-      sprintf(
-        paste0(
-          "Control temporal aplicado (corte %s): %d observaciones excluidas ",
-          "(%d futuras y %d inválidas); %d observaciones adicionales fuera ",
-          "del rango esperado del evento permanecen marcadas para revisión; ",
-          "%d deployments excluidos y %d fechas finales acotadas."
-        ),
-        fecha_corte, resumen[["observaciones_excluidas"]],
-        resumen[["observaciones_futuras"]], resumen[["observaciones_fecha_invalida"]],
-        resumen[["observaciones_fuera_evento_advertidas"]], resumen[["deployments_excluidos"]],
-        resumen[["deployments_fin_futuro_acotado"]]
-      ),
-      call. = FALSE
-    )
-  }
-
-  deployments$start_date <- inicio
-  deployments$end_date <- fin
-  deployments$end_date[fin_futuro & !excluir_dep] <- fecha_corte
-
-  list(
-    observaciones = observaciones[!excluir_obs, , drop = FALSE],
-    deployments = deployments[!excluir_dep, , drop = FALSE],
-    resumen = resumen
-  )
-}
-
-tamano_objeto_mb <- function(objeto) {
-  round(as.numeric(utils::object.size(objeto)) / 1024^2, 2)
-}
-
-imprimir_reporte_rendimiento <- function(
-    contexto,
-    inicio,
-    cpu_inicio,
-    memoria_inicio,
-    hitos,
-    datos) {
-  fin <- Sys.time()
-  cpu_fin <- proc.time()
-  transcurrido <- max(as.numeric(difftime(fin, inicio, units = "secs")), .Machine$double.eps)
-  cpu_usuario <- unname(cpu_fin[["user.self"]] - cpu_inicio[["user.self"]])
-  cpu_sistema <- unname(cpu_fin[["sys.self"]] - cpu_inicio[["sys.self"]])
-  cpu_promedio <- 100 * (cpu_usuario + cpu_sistema) / transcurrido
-  memoria_fin <- memoria_r_mb()
-
-  contar_unicos <- function(data, columna) {
-    if (is.null(data) || nrow(data) == 0 || !columna %in% names(data)) return(0L)
-    valores <- data[[columna]]
-    length(unique(valores[!is.na(valores)]))
-  }
-  filas <- function(data) if (is.null(data)) 0L else nrow(data)
-
-  cat("\n", strrep("=", 72), "\n", sep = "")
-  cat("REPORTE DE RENDIMIENTO · DASHBOARD RED OTUS\n")
-  cat(strrep("-", 72), "\n", sep = "")
-  cat(sprintf("Ejecución:       %s\n", format(inicio, "%Y-%m-%d %H:%M:%S")))
-  cat(sprintf("Vista:           %s\n", contexto$vista))
-  cat(sprintf("Entidad:         %s\n", contexto$entidad))
-  cat(sprintf("Evento:          %s\n", contexto$evento))
-  cat(sprintf("Independencia:   %s\n", contexto$intervalo))
-  cat(sprintf("Tiempo total:    %.2f s\n", transcurrido))
-  cat(sprintf("CPU R:           %.2f s usuario · %.2f s sistema · %.1f%% promedio estimado\n",
-              cpu_usuario, cpu_sistema, cpu_promedio))
-  cat(sprintf("Memoria R:       %.2f MB inicial · %.2f MB final · %+.2f MB\n",
-              memoria_inicio, memoria_fin, memoria_fin - memoria_inicio))
-  entero <- function(valor) {
-    format(valor, big.mark = ".", decimal.mark = ",", scientific = FALSE, trim = TRUE)
-  }
-  cat(sprintf("Datos filtrados: %s observaciones · %s instalaciones\n",
-              entero(filas(datos$observaciones)),
-              entero(filas(datos$sitios))))
-  cat(sprintf("Cobertura:       %d proyectos · %d eventos · %d especies\n",
-              contar_unicos(datos$observaciones, "project_id"),
-              contar_unicos(datos$observaciones, "subproject_name"),
-              contar_unicos(datos$observaciones, "sp_binomial")))
-  cat(sprintf("Resultados:      %s filas en ranking · %s filas en indicadores\n",
-              entero(filas(datos$ranking)), entero(filas(datos$indicadores))))
-  cat(sprintf("Objetos medidos: %.2f MB\n", sum(vapply(datos, tamano_objeto_mb, numeric(1)))))
-  if (length(hitos) > 0) {
-    orden <- order(unlist(hitos))
-    detalle <- paste(
-      sprintf("%s %.2fs", names(hitos)[orden], unlist(hitos)[orden]),
-      collapse = " · "
-    )
-    cat("Hitos:           ", detalle, "\n", sep = "")
-  }
-  cat(sprintf("Proceso R:       PID %d · R %s\n", Sys.getpid(), getRversion()))
-  cat(strrep("=", 72), "\n\n", sep = "")
-
-  invisible(list(
-    elapsed_seconds = transcurrido,
-    cpu_user_seconds = cpu_usuario,
-    cpu_system_seconds = cpu_sistema,
-    estimated_cpu_percent = cpu_promedio,
-    memory_start_mb = memoria_inicio,
-    memory_end_mb = memoria_fin
-  ))
-}
-
 formatear_fecha_es <- function(fecha) {
   fecha <- suppressWarnings(as.Date(fecha))
   if (length(fecha) == 0 || is.na(fecha[[1]])) {
@@ -335,8 +319,8 @@ formatear_fecha_es <- function(fecha) {
     "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"
   )
   paste0(
-    format(fecha[[1]], "%Y"), ", ", as.integer(format(fecha[[1]], "%d")),
-    " de ", meses[[as.integer(format(fecha[[1]], "%m"))]]
+    as.integer(format(fecha[[1]], "%d")), " de ",
+    meses[[as.integer(format(fecha[[1]], "%m"))]], " de ", format(fecha[[1]], "%Y")
   )
 }
 
@@ -386,53 +370,6 @@ listar_imagenes_galeria <- function(
     }),
     use.names = FALSE
   ))
-}
-
-# Resume la disponibilidad de fotografías destacadas para cada proyecto
-# publicado. Se utiliza al iniciar la aplicación para advertir carpetas faltantes
-# y mostrar cuántas imágenes reconoce la galería en cada project_id.
-inventariar_imagenes_proyectos <- function(
-  proyectos,
-  favorites_root,
-  pattern = "\\.(jpe?g|png)$"
-) {
-  columnas <- c("project_id", "project_short_name")
-  if (is.null(proyectos) || nrow(proyectos) == 0 ||
-      !all(columnas %in% names(proyectos))) {
-    return(data.frame(
-      project_id = character(0), project_short_name = character(0),
-      image_count = integer(0), stringsAsFactors = FALSE
-    ))
-  }
-
-  catalogo <- unique(data.frame(
-    project_id = as.character(proyectos$project_id),
-    project_short_name = as.character(proyectos$project_short_name),
-    stringsAsFactors = FALSE
-  ))
-  catalogo <- catalogo[
-    !is.na(catalogo$project_id) & nzchar(catalogo$project_id),
-    , drop = FALSE
-  ]
-  catalogo$project_short_name[
-    is.na(catalogo$project_short_name) | !nzchar(catalogo$project_short_name)
-  ] <- "Proyecto sin nombre"
-  catalogo <- catalogo[!duplicated(catalogo$project_id), , drop = FALSE]
-  catalogo <- catalogo[order(catalogo$project_id), , drop = FALSE]
-
-  catalogo$image_count <- vapply(catalogo$project_id, function(project_id) {
-    carpeta <- file.path(favorites_root, project_id)
-    if (!dir.exists(carpeta)) return(0L)
-    as.integer(length(list.files(
-      carpeta,
-      pattern = pattern,
-      ignore.case = TRUE,
-      recursive = FALSE,
-      full.names = FALSE
-    )))
-  }, integer(1))
-  rownames(catalogo) <- NULL
-  catalogo
 }
 
 es_seleccion_global_evento <- function(valor) {
@@ -529,78 +466,21 @@ componente_nombre_archivo <- function(valor, valor_global) {
   if (nzchar(limpio)) limpio else valor_global
 }
 
-normalizar_encabezados_csv <- function(datos) {
-  #' Retira tildes de los encabezados sin modificar los valores de la tabla.
-  #'
-  #' Los datos se conservan en UTF-8; esta normalización evita que programas
-  #' que ignoran la codificación muestren encabezados como "ImÃ¡genes".
-  resultado <- datos
-  encabezados <- iconv(names(resultado), from = "UTF-8", to = "ASCII//TRANSLIT")
-  encabezados[is.na(encabezados)] <- names(resultado)[is.na(encabezados)]
-  names(resultado) <- encabezados
-  resultado
-}
-
 preparar_ranking_para_exportacion <- function(datos) {
-  #' Sustituye los NA analíticos por mensajes que explican su causa.
+  #' Conserva las métricas como valores numéricos aptos para análisis.
   #'
-  #' La diurnalidad ausente representa una especie sin detecciones en el
-  #' evento. Una frecuencia ausente indica que las detecciones no pudieron
-  #' ubicarse dentro del periodo válido de instalación de la cámara.
+  #' Los valores no finitos se exportan como celdas vacías.
   resultado <- datos
-  columnas_diurnalidad <- grep("^Diurnalidad ", names(resultado), value = TRUE)
-  columnas_frecuencia <- grep("^Frecuencia ", names(resultado), value = TRUE)
-
-  convertir_columna <- function(valores, mensaje) {
-    faltantes <- is.na(valores) | !is.finite(as.numeric(valores))
-    texto <- format(
-      as.numeric(valores),
-      trim = TRUE,
-      scientific = FALSE,
-      decimal.mark = ",",
-      digits = 15
-    )
-    texto[faltantes] <- mensaje
-    texto
-  }
-
-  for (columna in columnas_diurnalidad) {
-    resultado[[columna]] <- convertir_columna(
-      resultado[[columna]], "Sin detecciones en el evento"
-    )
-  }
-  for (columna in columnas_frecuencia) {
-    resultado[[columna]] <- convertir_columna(
-      resultado[[columna]], "Revisar fechas de instalación"
-    )
+  columnas_metricas <- grep(
+    "^(Ocupación|Ocupacion|Frecuencia|Diurnalidad) ",
+    names(resultado), value = TRUE
+  )
+  for (columna in columnas_metricas) {
+    valores <- suppressWarnings(as.numeric(resultado[[columna]]))
+    valores[!is.finite(valores)] <- NA_real_
+    resultado[[columna]] <- valores
   }
   resultado
-}
-
-escribir_csv_excel <- function(datos, archivo, sep = ";", dec = ",", na = "") {
-  #' Escribe un CSV UTF-8 con BOM para su apertura directa en Excel.
-  datos <- normalizar_encabezados_csv(datos)
-  temporal <- tempfile(fileext = ".csv")
-  on.exit(unlink(temporal), add = TRUE)
-
-  utils::write.table(
-    datos,
-    temporal,
-    sep = sep,
-    dec = dec,
-    quote = FALSE,
-    col.names = TRUE,
-    row.names = FALSE,
-    fileEncoding = "UTF-8",
-    na = na
-  )
-
-  tamano <- file.info(temporal)$size
-  contenido <- readBin(temporal, what = "raw", n = tamano)
-  conexion <- file(archivo, open = "wb")
-  on.exit(close(conexion), add = TRUE)
-  writeBin(c(as.raw(c(0xEF, 0xBB, 0xBF)), contenido), conexion)
-  invisible(archivo)
 }
 
 etiqueta_intervalo_archivo <- function(valor) {
@@ -626,24 +506,12 @@ construir_nombre_descarga <- function(
   partes <- c(
     componente_nombre_archivo(seccion, "Archivo"),
     componente_nombre_archivo(entidad, "Entidad"),
-    componente_nombre_archivo(evento, "Evento"),
+    componente_nombre_archivo(evento, "Temporada"),
     etiqueta_intervalo_archivo(intervalo),
     format(fecha, "%d_%m_%Y"),
     format(fecha, "%H_%M")
   )
   paste0(paste(partes, collapse = "-"), ".", sub("^\\.", "", extension))
-}
-
-validar_columnas <- function(datos, columnas, nombre_datos) {
-  faltantes <- setdiff(columnas, names(datos))
-  if (length(faltantes) > 0) {
-    stop(
-      "El archivo ", nombre_datos, " no cumple el esquema requerido. Faltan: ",
-      paste(faltantes, collapse = ", "),
-      call. = FALSE
-    )
-  }
-  invisible(TRUE)
 }
 
 extract_date_ymd <- function(df) {
@@ -674,24 +542,19 @@ consolidar_estadisticas_sitios <- function(tableSites, nombre_proyecto) {
   #' Agrega estadísticas de múltiples sitios
   #'
   #' Consolida métricas operacionales y de biodiversidad de todos los sitios
-  #' de una vista (corporación/evento o proyecto/evento), generando totales
+  #' de una vista (corporación/temporada o proyecto/temporada), generando totales
   #' agregados para ambas vistas.
   #'
   #' @param tableSites DataFrame con columnas: n, ndepl, effort, ospTot, etc.
-  #' @param nombre_proyecto String identificador de la vista (corporación o
-  #'        proyecto, combinado con el evento de muestreo)
+  #' @param nombre_proyecto Etiqueta de la vista con la entidad y la temporada.
   #'
   #' @return DataFrame con fila única de totales consolidados
   #'
   #' @details
-  #' Filtra registros válidos (n > 0) y suma:
-  #'   - Imágenes totales
-  #'   - Número de deployments
-  #'   - Días-cámara acumulados
-  #'   - Especies totales (Mammalia, Aves, Total)
-  #'
-  # Incluir cámaras válidas sin detecciones: aportan al esfuerzo y al
-  # denominador de ocupación aunque su conteo de imágenes sea cero.
+  #' Suma imágenes, eventos de muestreo, días-cámara y conteos de especies de
+  #' cada sitio. Incluye sitios con cero imágenes porque aportan al esfuerzo.
+  #' Los conteos de especies se suman por sitio. La riqueza única de la selección
+  #' se obtiene de los indicadores Gold.
   datos_validos <- tableSites[!is.na(tableSites$n) & tableSites$n >= 0, ]
 
   if (nrow(datos_validos) == 0) {
@@ -742,206 +605,11 @@ consolidar_estadisticas_sitios <- function(tableSites, nombre_proyecto) {
 }
 
 # ===============================================================================
-# FUNCIONES DE VISUALIZACIÓN Y ANÁLISIS
-# ===============================================================================
-
-makeSpeciesTable <- function(subset, deployments, interval = 30, unit = "minutes") {
-  #' Genera el ranking taxonómico y las métricas por evento de cada especie.
-  #'
-  #' @param subset Observaciones ya filtradas por entidad y evento.
-  #' @param deployments Instalaciones ya filtradas por la misma entidad/evento.
-  #' @param interval Intervalo usado para definir registros independientes.
-  #' @param unit Unidad del intervalo (`minutes` u `hours`).
-  #'
-  #' @return Data frame con taxonomía, abundancia y, por evento, ocupación,
-  #'   frecuencia de detección por ocasiones de 7 días y diurnalidad media.
-
-  columnas_base <- data.frame(
-    Ranking = integer(), Especie = character(), Clase = character(),
-    Orden = character(), Familia = character(), Genero = character(),
-    "Numero imagenes" = integer(), "Registros independientes" = integer(),
-    stringsAsFactors = FALSE, check.names = FALSE
-  )
-  if (is.null(subset) || nrow(subset) == 0) return(columnas_base)
-
-  validar_columnas(
-    subset,
-    c(
-      "project_id", "subproject_name", "deployment_name", "photo_datetime",
-      "sp_binomial", "class", "order", "family", "genus"
-    ),
-    "fact_observation.parquet (datos filtrados)"
-  )
-  validar_columnas(
-    deployments,
-    c("project_id", "subproject_name", "deployment_name", "start_date", "end_date"),
-    "dim_deployment.parquet (datos filtrados)"
-  )
-
-  primer_valor_valido <- function(x) {
-    x <- as.character(x)
-    x <- x[!is.na(x) & nzchar(x)]
-    if (length(x) == 0) "Sin informacion" else x[[1]]
-  }
-  clave_deployment <- function(project_id, evento, deployment_name) {
-    paste(as.character(project_id), as.character(evento), as.character(deployment_name), sep = "||")
-  }
-
-  datos <- subset %>%
-    dplyr::filter(!is.na(sp_binomial), nzchar(as.character(sp_binomial))) %>%
-    dplyr::mutate(
-      sp_binomial = as.character(sp_binomial),
-      subproject_name = as.character(subproject_name),
-      deployment_name = as.character(deployment_name),
-      .deployment_key = clave_deployment(project_id, subproject_name, deployment_name)
-    )
-  if (nrow(datos) == 0) return(columnas_base)
-
-  datos_independientes <- suppressMessages(
-    remove_duplicates(datos, interval = interval, unit = unit)
-  )
-
-  taxonomia <- datos %>%
-    dplyr::group_by(sp_binomial) %>%
-    dplyr::summarise(
-      Clase = primer_valor_valido(class),
-      Orden = primer_valor_valido(order),
-      Familia = primer_valor_valido(family),
-      Genero = primer_valor_valido(genus),
-      .groups = "drop"
-    )
-  imagenes <- datos %>%
-    dplyr::count(sp_binomial, name = "Numero imagenes")
-  independientes <- datos_independientes %>%
-    dplyr::count(sp_binomial, name = "Registros independientes")
-
-  resultado <- independientes %>%
-    dplyr::left_join(imagenes, by = "sp_binomial") %>%
-    dplyr::left_join(taxonomia, by = "sp_binomial") %>%
-    dplyr::arrange(dplyr::desc(.data[["Registros independientes"]]), sp_binomial) %>%
-    dplyr::transmute(
-      Ranking = dplyr::row_number(), Especie = sp_binomial,
-      Clase, Orden, Familia, Genero,
-      "Numero imagenes" = .data[["Numero imagenes"]],
-      "Registros independientes" = .data[["Registros independientes"]]
-    )
-
-  deployments_normalizados <- deployments %>%
-    dplyr::mutate(
-      subproject_name = as.character(subproject_name),
-      deployment_name = as.character(deployment_name),
-      start_date = suppressWarnings(as.Date(start_date)),
-      end_date = suppressWarnings(as.Date(end_date)),
-      .deployment_key = clave_deployment(project_id, subproject_name, deployment_name)
-    ) %>%
-    dplyr::group_by(.deployment_key, subproject_name) %>%
-    dplyr::summarise(
-      start_date = if (all(is.na(start_date))) as.Date(NA) else min(start_date, na.rm = TRUE),
-      end_date = if (all(is.na(end_date))) as.Date(NA) else max(end_date, na.rm = TRUE),
-      .groups = "drop"
-    )
-
-  eventos <- sort(unique(datos$subproject_name[!is.na(datos$subproject_name) & nzchar(datos$subproject_name)]), decreasing = TRUE)
-  for (evento in eventos) {
-    datos_evento <- datos %>% dplyr::filter(subproject_name == evento)
-    independientes_evento <- datos_independientes %>%
-      dplyr::filter(as.character(subproject_name) == evento)
-
-    deployments_evento <- deployments_normalizados %>%
-      dplyr::filter(
-        subproject_name == evento,
-        !is.na(start_date),
-        !is.na(end_date),
-        end_date >= start_date
-      )
-    total_sitios <- dplyr::n_distinct(deployments_evento$.deployment_key)
-    ocupacion <- independientes_evento %>%
-      dplyr::group_by(sp_binomial) %>%
-      dplyr::summarise(
-        valor = if (total_sitios > 0) {
-          dplyr::n_distinct(.deployment_key) / total_sitios
-        } else {
-          NA_real_
-        },
-        .groups = "drop"
-      )
-
-    registros_deployment <- independientes_evento %>%
-      dplyr::mutate(
-        photo_datetime = as.POSIXct(photo_datetime),
-        photo_date = as.Date(photo_datetime)
-      ) %>%
-      dplyr::left_join(
-        deployments_normalizados %>% dplyr::filter(subproject_name == evento),
-        by = c(".deployment_key", "subproject_name")
-      ) %>%
-      dplyr::filter(
-        !is.na(start_date), !is.na(end_date), end_date >= start_date,
-        !is.na(photo_date), photo_date >= start_date, photo_date <= end_date
-      ) %>%
-      dplyr::mutate(
-        total_ocasiones = pmax(
-          1L,
-          ceiling((as.numeric(end_date - start_date) + 1) / OCCASION_WINDOW_DAYS)
-        ),
-        ocasion = floor(
-          as.numeric(photo_date - start_date) / OCCASION_WINDOW_DAYS
-        ) + 1L
-      )
-
-    denominadores <- registros_deployment %>%
-      dplyr::distinct(sp_binomial, .deployment_key, total_ocasiones) %>%
-      dplyr::group_by(sp_binomial) %>%
-      dplyr::summarise(total_ocasiones = sum(total_ocasiones), .groups = "drop")
-    numeradores <- registros_deployment %>%
-      dplyr::filter(ocasion >= 1, ocasion <= total_ocasiones) %>%
-      dplyr::distinct(sp_binomial, .deployment_key, ocasion) %>%
-      dplyr::count(sp_binomial, name = "ocasiones_deteccion")
-    frecuencia <- denominadores %>%
-      dplyr::left_join(numeradores, by = "sp_binomial") %>%
-      dplyr::mutate(
-        ocasiones_deteccion = dplyr::coalesce(ocasiones_deteccion, 0L),
-        valor = ocasiones_deteccion / total_ocasiones
-      ) %>%
-      dplyr::select(sp_binomial, valor)
-
-    diurnalidad <- independientes_evento %>%
-      dplyr::mutate(
-        photo_datetime = as.POSIXct(photo_datetime),
-        fecha = as.Date(photo_datetime),
-        es_diurno = lubridate::hour(photo_datetime) >= 6 & lubridate::hour(photo_datetime) < 18
-      ) %>%
-      dplyr::filter(!is.na(fecha)) %>%
-      dplyr::group_by(sp_binomial, fecha) %>%
-      dplyr::summarise(proporcion_diaria = mean(es_diurno), .groups = "drop") %>%
-      dplyr::group_by(sp_binomial) %>%
-      dplyr::summarise(valor = mean(proporcion_diaria), .groups = "drop")
-
-    metricas_evento <- stats::setNames(
-      list(ocupacion, frecuencia, diurnalidad),
-      c(
-        paste0("Ocupaci\u00f3n ", evento),
-        paste0("Frecuencia ", evento),
-        paste0("Diurnalidad ", evento)
-      )
-    )
-    for (nombre_columna in names(metricas_evento)) {
-      metrica <- metricas_evento[[nombre_columna]]
-      names(metrica)[names(metrica) == "valor"] <- nombre_columna
-      resultado <- resultado %>% dplyr::left_join(metrica, by = c("Especie" = "sp_binomial"))
-    }
-  }
-
-  names(resultado)[names(resultado) == "Genero"] <- "G\u00e9nero"
-  resultado
-}
-
-# ===============================================================================
 # GRÁFICOS COMPARATIVOS DE OCUPACIÓN Y DIURNALIDAD
 # ===============================================================================
 
 ordenar_eventos_cronologicamente <- function(eventos) {
-  #' Ordena identificadores de evento desde el periodo más antiguo al más reciente.
+  #' Ordena identificadores de temporada desde la más antigua hasta la más reciente.
   #'
   #' Reconoce el formato operativo AAAA_N y conserva un orden estable para otros
   #' nombres que incluyan un año de cuatro dígitos.
@@ -978,7 +646,7 @@ prepareSpeciesMetricData <- function(
 ) {
   #' Prepara los datos que alimentan las gráficas de ocupación y diurnalidad.
   #'
-  #' Devuelve la misma selección de especies y eventos empleada por
+  #' Devuelve la misma selección de especies y temporadas empleada por
   #' makeSpeciesMetricGraph(), en formato largo y con valores entre 0 y 1.
 
   metric <- match.arg(metric)
@@ -1029,7 +697,7 @@ prepareSpeciesMetricData <- function(
 
   # La selección sigue correspondiendo a las especies con más registros
   # independientes. Dentro de esa muestra, el eje se ordena por la métrica:
-  # valor del evento seleccionado o promedio de los eventos comparados.
+  # valor de la temporada seleccionada o promedio de las temporadas comparadas.
   species_order <- plot_data %>%
     dplyr::group_by(Especie) %>%
     dplyr::summarise(
@@ -1056,15 +724,16 @@ makeSpeciesMetricGraph <- function(
 ) {
   #' Grafica ocupación o diurnalidad por especie.
   #'
-  #' Usa un gráfico de segmentos para un evento y una matriz de calor para la
-  #' comparación de eventos recientes.
+  #' Usa un gráfico de segmentos para una temporada y una matriz de calor para la
+  #' comparación de temporadas recientes.
   #'
-  #' @param species_table Tabla generada por makeSpeciesTable().
+  #' @param species_table Tabla de ranking con métricas por temporada. La vista
+  #'   la obtiene de los productos Gold mediante tabla_especies_gold().
   #' @param metric Métrica: "ocupacion" o "diurnalidad".
-  #' @param selected_event Identificador del evento seleccionado.
-  #' @param all_events TRUE cuando el filtro corresponde a todos los eventos.
+  #' @param selected_event Identificador de la temporada seleccionada.
+  #' @param all_events TRUE cuando la selección incluye todas las temporadas.
   #' @param top_n Número máximo de especies a mostrar.
-  #' @param max_events Número máximo de eventos recientes en la comparación.
+  #' @param max_events Número máximo de temporadas recientes en la comparación.
   #' @param interval_label Nombre del intervalo aplicado para el subtítulo.
   #'
   #' @return Objeto ggplot.
@@ -1124,16 +793,19 @@ makeSpeciesMetricGraph <- function(
     ""
   }
 
+  # Estándar del proyecto: dos decimales, coma decimal y espacio antes de %.
   percentage_label <- function(values) {
     vapply(values, function(value) {
-      formatted <- format(
+      formatted <- formatC(
         round(value * 100, 2),
-        trim = TRUE,
-        scientific = FALSE,
-        decimal.mark = ","
+        format = "f", digits = 2, big.mark = ".", decimal.mark = ","
       )
-      paste0(formatted, "%")
+      paste0(formatted, " %")
     }, character(1))
+  }
+  # Las marcas de escala (ejes y leyendas) se muestran sin decimales.
+  axis_percentage_label <- function(values) {
+    paste0(formatC(round(values * 100), format = "d", big.mark = ".", decimal.mark = ","), " %")
   }
 
   if (isTRUE(all_events)) {
@@ -1174,16 +846,16 @@ makeSpeciesMetricGraph <- function(
         colors = metric_config$heatmap_colors,
         limits = c(0, 1),
         breaks = seq(0, 1, by = 0.25),
-        labels = percentage_label,
+        labels = axis_percentage_label,
         na.value = "#E8EDF2"
       ) +
       ggplot2::labs(
         title = metric_config$title,
         subtitle = paste0(
-          "Matriz comparativa · Últimos ", length(shown_events),
-          " eventos · Top ", shown_species, " especies", interval_subtitle
+          "Matriz comparativa · Últimas ", length(shown_events),
+          " temporadas · Top ", shown_species, " especies", interval_subtitle
         ),
-        x = "Evento",
+        x = "Temporada",
         y = NULL,
         fill = metric_config$prefix
       ) +
@@ -1256,13 +928,13 @@ makeSpeciesMetricGraph <- function(
       ggplot2::scale_x_continuous(
         limits = c(0, 1.10),
         breaks = seq(0, 1, by = 0.25),
-        labels = percentage_label,
+        labels = axis_percentage_label,
         expand = ggplot2::expansion(mult = c(0.01, 0))
       ) +
       ggplot2::labs(
         title = metric_config$title,
         subtitle = paste0(
-          "Evento ", shown_events[[1]], " · Top ", shown_species,
+          "Temporada ", shown_events[[1]], " · Top ", shown_species,
           " especies", interval_subtitle, " · Línea punteada: promedio"
         ),
         x = metric_config$axis,
@@ -1288,7 +960,7 @@ makeSpeciesMetricGraph <- function(
 
 
 makeMapLeaflet <- function(data, selected_sites, bounds, input_site, mode = "proyectos") {
-  #' Crea el mapa de cámaras y sus fichas informativas.
+  #' Crea el mapa de eventos de muestreo (deployments) y sus fichas informativas.
   #'
   #' @param data Sitios filtrados con coordenadas, proyecto, contacto y métricas.
   #' @param selected_sites Sitios que deben resaltarse.
@@ -1344,7 +1016,7 @@ makeMapLeaflet <- function(data, selected_sites, bounds, input_site, mode = "pro
         format(valor, big.mark = ".", decimal.mark = ",", scientific = FALSE, trim = TRUE)
     }
     formato_decimal <- function(valor) {
-        format(valor, decimal.mark = ",", nsmall = 2, scientific = FALSE, trim = TRUE)
+        format(round(valor, 2), big.mark = ".", decimal.mark = ",", nsmall = 2, scientific = FALSE, trim = TRUE)
     }
 
     popups <- character(nrow(data_valid))
@@ -1394,7 +1066,7 @@ makeMapLeaflet <- function(data, selected_sites, bounds, input_site, mode = "pro
             "<div style='background: linear-gradient(135deg, #1A5490 0%, #0397D6 100%); ",
             "color: white; padding: 10px 12px; margin: -10px -10px 10px -10px; ",
             "border-radius: 4px 4px 0 0; font-weight: bold; font-size: 14px;'>",
-            "📍 ", site_name,
+            "📍 Evento de muestreo: ", site_name,
             "</div>",
             "<div style='margin-bottom: 8px; color: #555; font-size: 12px;'>",
             contexto_popup,
@@ -1635,7 +1307,7 @@ makeActivityPattern <- function(data, top_n = 10, interval = 30, unit = "minutes
             titlefont = list(size = 11, color = "#2c3e50")
           ),
           yaxis = list(
-            title = "Eventos independientes",
+            title = "Registros independientes",
             gridcolor = "#ecf0f1",
             titlefont = list(size = 11, color = "#2c3e50"),
             rangemode = "tozero"
@@ -1696,7 +1368,7 @@ makeActivityPattern <- function(data, top_n = 10, interval = 30, unit = "minutes
           title = "Patrón de actividad circadiana por especie",
           subtitle = paste("Top", length(species_list), "especies más detectadas"),
           x = "Hora del día (0-24)",
-          y = "Eventos independientes",
+          y = "Registros independientes",
           color = "Especie",
           fill = "Especie"
         ) +
@@ -1902,62 +1574,12 @@ makeActivityPattern <- function(data, top_n = 10, interval = 30, unit = "minutes
 }
 
 # ===============================================================================
-# FUNCIONES PARA CÁLCULO DE ÍNDICES DE DIVERSIDAD
-# ===============================================================================
-
-calcular_numeros_hill <- function(data, q = 1) {
-  #' Calcula la diversidad efectiva de orden 0, 1 o 2.
-  #' @param data Observaciones con la columna `sp_binomial`.
-  #' @param q Orden de Hill solicitado.
-  #' @return Número de especies efectivas o `NA` cuando no hay datos.
-  
-  if (!("sp_binomial" %in% names(data)) || nrow(data) == 0) {
-    return(NA)
-  }
-  
-  # Contar individuos por especie
-  conteos <- data %>%
-    filter(!is.na(sp_binomial)) %>%
-    count(sp_binomial, name = "n_individuos")
-  
-  if (nrow(conteos) == 0) {
-    return(NA)
-  }
-  
-  total <- sum(conteos$n_individuos)
-  
-  proporciones <- conteos$n_individuos / total
-  
-  # Eliminar proporciones cero
-  proporciones <- proporciones[proporciones > 0]
-  
-  if (q == 0) {
-    # q = 0: Riqueza de especies (simplemente el número de especies)
-    hill <- length(proporciones)
-    
-  } else if (q == 1) {
-    # q = 1: Exponencial de Shannon
-    # ^1D = exp(-Σ p_i * ln(p_i))
-    shannon <- -sum(proporciones * log(proporciones))
-    hill <- exp(shannon)
-    
-  } else {
-    # q > 0 y q ≠ 1: Fórmula general
-    # ^qD = (Σ p_i^q)^(1/(1-q))
-    suma_potencias <- sum(proporciones^q)
-    hill <- suma_potencias^(1/(1-q))
-  }
-  
-  return(round(hill, 2))
-}
-
-# ===============================================================================
-# FUNCIÓN PARA FILTRADO DE EVENTOS INDEPENDIENTES
+# FUNCIÓN PARA FILTRADO DE REGISTROS INDEPENDIENTES
 # ===============================================================================
 
 remove_duplicates <- function(data, interval = 30, unit = "minutes") {
-  #' Conserva detecciones independientes por cámara, evento y especie.
-  #' @param data Observaciones con cámara, fecha y nombre científico.
+  #' Conserva registros independientes por evento de muestreo, temporada y especie.
+  #' @param data Observaciones con evento de muestreo, fecha y nombre científico.
   #' @param interval Separación mínima entre detecciones conservadas.
   #' @param unit Unidad del intervalo.
   #' @return Observaciones filtradas; los registros sin taxón se preservan.
@@ -2004,14 +1626,14 @@ remove_duplicates <- function(data, interval = 30, unit = "minutes") {
       timestamp = as.POSIXct(photo_datetime, format = "%Y-%m-%d %H:%M:%S")
     )
   
-  # Descartar fechas no interpretables.
+  # Si ninguna fecha de los registros con taxón es interpretable, devolver
+  # la entrada sin aplicar el intervalo.
   if (all(is.na(data_with_taxon$timestamp))) {
     warning("No se pudo convertir photo_datetime a timestamp válido")
     return(data)
   }
   
-  # Incluir proyecto y evento evita mezclar cámaras con nombres repetidos entre
-  # proyectos o periodos de muestreo.
+  # El proyecto y la temporada distinguen eventos de muestreo con nombres repetidos.
   group_cols <- intersect(
     c("project_id", "subproject_name", "deployment_name", "sp_binomial"),
     names(data_with_taxon)
@@ -2075,186 +1697,6 @@ remove_duplicates <- function(data, interval = 30, unit = "minutes") {
   ))
   
   return(data_final)
-  
-}
-
-# ===============================================================================
-# FUNCIÓN PARA CALCULAR INDICADORES POR PERÍODO (VISTA CONSOLIDADA)
-# ===============================================================================
-
-calcular_indicadores_por_periodo <- function(tableSites_consolidado, iavhdata_consolidado, mostrar_consolidado = TRUE) {
-  # Resume operación y diversidad por evento y, cuando aplica, en conjunto.
-  if (is.null(tableSites_consolidado) || nrow(tableSites_consolidado) == 0) {
-    return(data.frame(
-      Periodo = character(),
-      Imagenes = numeric(),
-      Camaras = numeric(),
-      Dias_camara = numeric(),
-      Especies = numeric(),
-      Mamiferos = numeric(),
-      Aves = numeric(),
-      Hill1 = numeric(),
-      Hill2 = numeric(),
-      Hill3 = numeric(),
-      stringsAsFactors = FALSE
-    ))
-  }
-  
-  periodos <- unique(tableSites_consolidado$evento_muestreo)
-  periodos <- periodos[!is.na(periodos)]
-  periodos <- sort(periodos, decreasing = TRUE)
-  
-  if (length(periodos) == 0) {
-    return(data.frame(
-      Periodo = character(),
-      Imagenes = numeric(),
-      Camaras = numeric(),
-      Dias_camara = numeric(),
-      Especies = numeric(),
-      Mamiferos = numeric(),
-      Aves = numeric(),
-      Hill1 = numeric(),
-      Hill2 = numeric(),
-      Hill3 = numeric(),
-      stringsAsFactors = FALSE
-    ))
-  }
-  
-  resultados <- list()
-  
-  for (periodo in periodos) {
-    sites_periodo <- tableSites_consolidado %>% filter(evento_muestreo == periodo)
-    data_periodo <- iavhdata_consolidado %>% filter(evento_muestreo == periodo)
-    
-    total_imagenes <- sum(sites_periodo$n, na.rm = TRUE)
-    
-    if (total_imagenes > 0) {
-      hill1 <- tryCatch(calcular_numeros_hill(data_periodo, q = 0), error = function(e) NA)
-      hill2 <- tryCatch(calcular_numeros_hill(data_periodo, q = 1), error = function(e) NA)
-      hill3 <- tryCatch(calcular_numeros_hill(data_periodo, q = 2), error = function(e) NA)
-      
-      # La riqueza se calcula desde las observaciones únicas del periodo.
-      especies_periodo <- data_periodo %>%
-        dplyr::filter(!is.na(sp_binomial) & sp_binomial != "") %>%
-        dplyr::pull(sp_binomial) %>%
-        unique() %>%
-        length()
-      
-      mamiferos_periodo <- data_periodo %>%
-        dplyr::filter(!is.na(sp_binomial) & sp_binomial != "" & 
-                      !is.na(class) & class == "Mammalia") %>%
-        dplyr::pull(sp_binomial) %>%
-        unique() %>%
-        length()
-      
-      aves_periodo <- data_periodo %>%
-        dplyr::filter(!is.na(sp_binomial) & sp_binomial != "" & 
-                      !is.na(class) & class == "Aves") %>%
-        dplyr::pull(sp_binomial) %>%
-        unique() %>%
-        length()
-      
-      # Incluir cámaras válidas aunque no tengan detecciones.
-      camaras_periodo <- if ("ndepl" %in% names(sites_periodo)) {
-        sum(sites_periodo$ndepl, na.rm = TRUE)
-      } else if ("site_name" %in% names(sites_periodo)) {
-        dplyr::n_distinct(sites_periodo$site_name)
-      } else {
-        nrow(sites_periodo)
-      }
-      
-      resultados[[periodo]] <- data.frame(
-        Periodo = periodo,
-        Imagenes = total_imagenes,
-        Camaras = camaras_periodo,
-        Dias_camara = sum(sites_periodo$effort, na.rm = TRUE),
-        Especies = especies_periodo,
-        Mamiferos = mamiferos_periodo,
-        Aves = aves_periodo,
-        Hill1 = ifelse(is.na(hill1), 0, hill1),
-        Hill2 = ifelse(is.na(hill2), 0, round(hill2, 2)),
-        Hill3 = ifelse(is.na(hill3), 0, round(hill3, 2)),
-        stringsAsFactors = FALSE
-      )
-    }
-  }
-  
-  if (length(resultados) == 0) {
-    return(data.frame(
-      Periodo = character(),
-      Imagenes = numeric(),
-      Camaras = numeric(),
-      Dias_camara = numeric(),
-      Especies = numeric(),
-      Mamiferos = numeric(),
-      Aves = numeric(),
-      Hill1 = numeric(),
-      Hill2 = numeric(),
-      Hill3 = numeric(),
-      stringsAsFactors = FALSE
-    ))
-  }
-  
-  tabla_periodos <- do.call(rbind, resultados)
-  
-  # El consolidado solo se agrega cuando existen varios periodos.
-  num_periodos <- nrow(tabla_periodos)
-  
-  if (mostrar_consolidado && num_periodos > 1) {
-    # Recalcular sobre toda la selección evita sumar especies repetidas.
-    especies_total <- iavhdata_consolidado %>%
-      dplyr::filter(!is.na(sp_binomial) & sp_binomial != "") %>%
-      dplyr::pull(sp_binomial) %>%
-      unique() %>%
-      length()
-    
-    mamiferos_total <- iavhdata_consolidado %>%
-      dplyr::filter(!is.na(sp_binomial) & sp_binomial != "" & 
-                    !is.na(class) & class == "Mammalia") %>%
-      dplyr::pull(sp_binomial) %>%
-      unique() %>%
-      length()
-    
-    aves_total <- iavhdata_consolidado %>%
-      dplyr::filter(!is.na(sp_binomial) & sp_binomial != "" & 
-                    !is.na(class) & class == "Aves") %>%
-      dplyr::pull(sp_binomial) %>%
-      unique() %>%
-      length()
-    
-    # Cada instalación cámara-evento aporta una unidad al consolidado.
-    camaras_total <- if ("ndepl" %in% names(tableSites_consolidado)) {
-      sum(tableSites_consolidado$ndepl, na.rm = TRUE)
-    } else if ("site_name" %in% names(tableSites_consolidado)) {
-      dplyr::n_distinct(tableSites_consolidado$site_name)
-    } else {
-      nrow(tableSites_consolidado)
-    }
-    
-    hill1_total <- tryCatch(calcular_numeros_hill(iavhdata_consolidado, q = 0), error = function(e) NA)
-    hill2_total <- tryCatch(calcular_numeros_hill(iavhdata_consolidado, q = 1), error = function(e) NA)
-    hill3_total <- tryCatch(calcular_numeros_hill(iavhdata_consolidado, q = 2), error = function(e) NA)
-    
-    fila_total <- data.frame(
-      Periodo = "CONSOLIDADO",
-      Imagenes = sum(tabla_periodos$Imagenes, na.rm = TRUE),
-      Camaras = camaras_total,
-      Dias_camara = sum(tabla_periodos$Dias_camara, na.rm = TRUE),
-      Especies = especies_total,
-      Mamiferos = mamiferos_total,
-      Aves = aves_total,
-      Hill1 = ifelse(is.na(hill1_total), 0, hill1_total),
-      Hill2 = ifelse(is.na(hill2_total), 0, round(hill2_total, 2)),
-      Hill3 = ifelse(is.na(hill3_total), 0, round(hill3_total, 2)),
-      stringsAsFactors = FALSE
-    )
-    
-    tabla_final <- rbind(tabla_periodos, fila_total)
-  } else {
-    tabla_final <- tabla_periodos
-  }
-  
-  return(tabla_final)
   
 }
 

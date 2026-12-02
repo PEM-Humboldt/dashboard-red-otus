@@ -17,18 +17,18 @@ QUALITY_RULES: dict[str, dict[str, str]] = {
         "result": "El procesamiento conservó la primera fila disponible para cada project_id y descartó las repeticiones de esta ejecución.",
     },
     "DEPLOYMENT_KEY_DUPLICATE": {
-        "title": "Una instalación de cámara aparece repetida",
-        "description": "La misma combinación de proyecto, cámara, evento y fechas de instalación aparece más de una vez en deployments.csv.",
-        "recommendation": "Revise las filas indicadas y deje una sola instalación cuando proyecto, deployment_id, evento, fecha inicial y fecha final sean iguales.",
+        "title": "Un evento de muestreo aparece repetido",
+        "description": "La misma combinación de proyecto, deployment_id, temporada y fechas del evento de muestreo aparece más de una vez en deployments.csv.",
+        "recommendation": "Revise las filas indicadas y deje un solo evento de muestreo cuando proyecto, deployment_id, temporada, fecha inicial y fecha final sean iguales.",
         "status": "Resuelto automáticamente",
-        "result": "El procesamiento conservó una sola instalación con esa combinación de campos y descartó las filas repetidas.",
+        "result": "El procesamiento conservó un solo evento de muestreo con esa combinación de campos y descartó las filas repetidas.",
     },
     "TIMESTAMP_INVALID": {
         "title": "La fecha y hora de captura está vacía o no es válida",
         "description": "El campo timestamp del registro está vacío o contiene un valor que no puede interpretarse como una fecha y hora de captura.",
         "recommendation": "Revise el campo timestamp de la imagen indicada en Wildlife Insights. Complete la fecha y la hora o corrija su formato antes de descargar nuevamente los datos.",
         "status": "Excluido por inconsistencia",
-        "result": "El registro se excluyó de la publicación porque sin una fecha y hora válidas no puede asignarse a un evento ni utilizarse en los cálculos temporales.",
+        "result": "El registro se excluyó de la publicación porque sin una fecha y hora válidas no puede ubicarse en el periodo de su evento de muestreo ni utilizarse en los cálculos temporales.",
     },
     "TIMESTAMP_BEFORE_START": {
         "title": "El registro es anterior al periodo seleccionado",
@@ -45,39 +45,39 @@ QUALITY_RULES: dict[str, dict[str, str]] = {
         "result": "El registro se excluyó únicamente por estar fuera del rango temporal solicitado; esto no implica un error en el dato.",
     },
     "DEPLOYMENT_EVENT_AMBIGUOUS": {
-        "title": "Un registro coincide con más de una instalación de la misma cámara",
-        "description": "El proyecto y el deployment_id llevan el registro a varias filas de deployments, generalmente porque sus periodos de instalación se superponen.",
-        "recommendation": "Revise en deployments.csv las fechas start_date y end_date de esa cámara y ajuste en Wildlife Insights los periodos que se superponen si no corresponden a instalaciones distintas.",
+        "title": "Un registro coincide con más de un evento de muestreo",
+        "description": "El proyecto y el deployment_id llevan el registro a varias filas de deployments.csv, generalmente porque los periodos de esos eventos de muestreo se superponen.",
+        "recommendation": "Revise en deployments.csv las fechas start_date y end_date de ese deployment_id y ajuste en Wildlife Insights los periodos que se superponen si no corresponden a eventos de muestreo distintos.",
         "status": "Resuelto automáticamente",
-        "result": "El procesamiento priorizó la instalación cuyo intervalo contiene la fecha de captura; si persistió más de una opción, eligió de forma determinística el primer evento ordenado.",
+        "result": "El procesamiento priorizó el evento de muestreo cuyo periodo contiene la fecha de captura; si persistió más de una opción, eligió de forma determinística el primero en orden.",
     },
     "DEPLOYMENT_ORPHAN": {
-        "title": "El proyecto y la cámara no aparecen en el archivo de instalaciones",
+        "title": "El evento de muestreo del registro no aparece en deployments.csv",
         "description": "La combinación de project_id y deployment_id del registro no tiene una fila correspondiente en deployments.csv.",
-        "recommendation": "Busque juntos project_id y deployment_id en el archivo images indicado y en deployments.csv. Corrija el identificador o complete la instalación faltante en Wildlife Insights antes de descargar nuevamente los datos.",
+        "recommendation": "Busque juntos project_id y deployment_id en el archivo images indicado y en deployments.csv. Corrija el identificador o complete el evento de muestreo faltante en Wildlife Insights antes de descargar nuevamente los datos.",
         "status": "Excluido por inconsistencia",
-        "result": "El registro se excluyó de la publicación porque no fue posible asociarlo con una instalación, un evento, un periodo de operación y una ubicación.",
+        "result": "El registro se excluyó de la publicación porque no fue posible asociarlo con un evento de muestreo, una temporada, un periodo de operación y una ubicación.",
     },
     "EVENT_NAME_MISSING": {
-        "title": "La instalación no tiene un evento de muestreo asignado",
-        "description": "La cámara sí aparece en deployments.csv, pero el campo subproject_name de esa instalación está vacío. Este campo identifica el evento de muestreo al que pertenecen sus registros.",
-        "recommendation": "Revise la instalación indicada en Wildlife Insights, asigne el evento correspondiente en subproject_name con el formato AAAA_número, por ejemplo 2026_1, y descargue nuevamente los datos.",
+        "title": "El evento de muestreo no tiene una temporada asignada",
+        "description": "El evento de muestreo sí aparece en deployments.csv, pero su campo subproject_name está vacío. Este campo identifica la temporada de muestreo a la que pertenecen sus registros.",
+        "recommendation": "Revise el evento de muestreo indicado en Wildlife Insights, asigne la temporada correspondiente en subproject_name con el formato AAAA_número, por ejemplo 2026_1, y descargue nuevamente los datos.",
         "status": "Excluido por inconsistencia",
-        "result": "El registro se excluyó de la publicación porque, aunque la cámara existe, no puede asignarse a un evento de muestreo.",
+        "result": "El registro se excluyó de la publicación porque, aunque el evento de muestreo existe, no puede asignarse a una temporada.",
     },
     "EVENT_CODE_INVALID": {
-        "title": "El evento de muestreo no usa el formato requerido",
-        "description": "El campo subproject_name de la instalación contiene un valor, pero no utiliza el formato AAAA_número, por ejemplo 2026_1.",
-        "recommendation": "Revise subproject_name en la instalación indicada, corrija el nombre del evento en Wildlife Insights con el formato AAAA_número y descargue nuevamente los datos.",
+        "title": "La temporada de muestreo no usa el formato requerido",
+        "description": "El campo subproject_name del evento de muestreo contiene un valor, pero no utiliza el formato de temporada AAAA_número, por ejemplo 2026_1.",
+        "recommendation": "Revise subproject_name en el evento de muestreo indicado, corrija el nombre de la temporada en Wildlife Insights con el formato AAAA_número y descargue nuevamente los datos.",
         "status": "Excluido por inconsistencia",
-        "result": "El registro se excluyó de la publicación porque no es posible identificar de forma confiable el año y el número de su evento de muestreo.",
+        "result": "El registro se excluyó de la publicación porque no es posible identificar de forma confiable el año y el número de su temporada de muestreo.",
     },
     "EVENT_YEAR_MISMATCH": {
-        "title": "La fecha de captura no corresponde temporalmente al evento",
+        "title": "La fecha de captura no corresponde a la temporada",
         "description": "El año del campo timestamp está fuera del margen permitido de un año antes o después del año registrado en subproject_name.",
-        "recommendation": "Compare timestamp con subproject_name en la instalación indicada. Corrija la fecha de captura o asigne la cámara al evento correcto en Wildlife Insights antes de descargar nuevamente los datos.",
+        "recommendation": "Compare timestamp con subproject_name en el evento de muestreo indicado. Corrija la fecha de captura o asigne la temporada correcta en Wildlife Insights antes de descargar nuevamente los datos.",
         "status": "Excluido por inconsistencia",
-        "result": "El registro se excluyó de la publicación porque la diferencia entre el año de captura y el año del evento supera el margen temporal admitido.",
+        "result": "El registro se excluyó de la publicación porque la diferencia entre el año de captura y el año de la temporada supera el margen temporal admitido.",
     },
     "TAXON_EXCLUDED": {
         "title": "El registro no permite construir un nombre científico válido",
@@ -87,25 +87,25 @@ QUALITY_RULES: dict[str, dict[str, str]] = {
         "result": "El registro se conserva en el reporte de calidad, pero no se incorpora al dataset publicado ni a los indicadores, rankings o gráficas de biodiversidad.",
     },
     "COORDINATE_INVALID": {
-        "title": "La instalación no puede ubicarse espacialmente",
+        "title": "El evento de muestreo no puede ubicarse espacialmente",
         "description": "Los campos latitude o longitude están vacíos, no son numéricos o se encuentran fuera de los rangos geográficos válidos.",
-        "recommendation": "Revise latitude y longitude en la instalación de Wildlife Insights: latitud entre -90 y 90 y longitud entre -180 y 180. Corrija los valores antes de descargar nuevamente los datos.",
+        "recommendation": "Revise latitude y longitude del evento de muestreo en Wildlife Insights: latitud entre -90 y 90 y longitud entre -180 y 180. Corrija los valores antes de descargar nuevamente los datos.",
         "status": "Procesado con limitación",
-        "result": "La instalación se conserva, pero queda sin asignación espacial de corporación y no puede representarse correctamente en el mapa.",
+        "result": "El evento de muestreo se conserva, pero queda sin asignación espacial de corporación y no puede representarse correctamente en el mapa.",
     },
     "DEPLOYMENT_PERIOD_REVERSED": {
-        "title": "La instalación tiene un periodo de operación inválido",
-        "description": "El campo end_date es anterior a start_date, por lo que las fechas describen un periodo de instalación imposible.",
-        "recommendation": "Revise start_date y end_date de la instalación en Wildlife Insights, corrija el orden de las fechas y descargue nuevamente los datos.",
+        "title": "El evento de muestreo tiene un periodo de operación inválido",
+        "description": "El campo end_date es anterior a start_date, por lo que las fechas describen un periodo de operación imposible.",
+        "recommendation": "Revise start_date y end_date del evento de muestreo en Wildlife Insights, corrija el orden de las fechas y descargue nuevamente los datos.",
         "status": "Excluido por inconsistencia",
-        "result": "La instalación se excluyó de la publicación porque no es posible calcular un periodo de operación válido.",
+        "result": "El evento de muestreo se excluyó de la publicación porque no es posible calcular un periodo de operación válido.",
     },
     "DEPLOYMENT_OUTSIDE_RANGE": {
-        "title": "La instalación se encuentra completamente fuera del periodo seleccionado",
+        "title": "El evento de muestreo se encuentra completamente fuera del periodo seleccionado",
         "description": "El periodo comprendido entre start_date y end_date no se cruza con las fechas inicial y final elegidas para la ejecución.",
-        "recommendation": "No requiere corrección si la exclusión es esperada. Si la instalación debe incluirse, amplíe el rango de fechas o revise start_date y end_date.",
+        "recommendation": "No requiere corrección si la exclusión es esperada. Si el evento de muestreo debe incluirse, amplíe el rango de fechas o revise start_date y end_date.",
         "status": "Excluido por criterios de análisis",
-        "result": "La instalación se excluyó únicamente por no coincidir con el periodo solicitado; esto no implica un error en sus fechas.",
+        "result": "El evento de muestreo se excluyó únicamente por no coincidir con el periodo solicitado; esto no implica un error en sus fechas.",
     },
     "MANUAL_CORPORATION_OVERRIDE": {
         "title": "La corporación del proyecto fue reasignada manualmente",
@@ -137,17 +137,6 @@ class QualityLog:
     """Acumula incidencias y genera resúmenes orientados al usuario."""
     def __init__(self) -> None:
         self._issues: list[QualityIssue] = []
-
-    @classmethod
-    def from_frame(cls, frame: pd.DataFrame) -> "QualityLog":
-        """Reconstruye el registro desde su tabla de detalle técnico."""
-        log = cls()
-        columns = list(QualityIssue.__dataclass_fields__)
-        for record in frame.reindex(columns=columns).to_dict(orient="records"):
-            source_row = record.get("source_row")
-            record["source_row"] = int(source_row) if pd.notna(source_row) else None
-            log.add(**record)
-        return log
 
     def add(self, **kwargs: Any) -> None:
         """Agrega una situación de calidad."""
@@ -224,8 +213,13 @@ class QualityLog:
                 parts = []
                 if str(example["source_file"]).strip():
                     location = str(example["source_file"])
-                    if str(example["source_row"]).strip():
-                        location += f", fila {example['source_row']}"
+                    row_text = str(example["source_row"]).strip()
+                    if row_text:
+                        try:
+                            row_text = f"{int(float(row_text)):,}".replace(",", ".")
+                        except ValueError:
+                            pass
+                        location += f", fila {row_text}"
                     parts.append(location)
                 if str(example["original_value"]).strip() and str(example["original_value"]) != "<NA>":
                     parts.append(f"valor: {example['original_value']}")

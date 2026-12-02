@@ -12,22 +12,31 @@ La solución está formada por:
 - Un dashboard unificado en R Shiny con vistas por proyecto y corporación.
 - Pruebas automáticas del pipeline y verificaciones de integridad de la publicación.
 
+La interfaz organiza la operación en tres áreas independientes:
+**Procesamiento de datos**, **Publicación y galería** y **Despliegue
+institucional**. Cada pestaña conserva su propio desplazamiento y puede abrirse
+directamente; las dependencias se controlan deshabilitando únicamente las
+acciones que todavía no cuentan con los insumos requeridos.
+
 ## 2. Organización del proyecto
 
 ```text
 dashboard-red-otus/
 ├── README.md
 ├── LICENSE
+├── 1_input/
+│   ├── initiatives/          # CSV validados y trazables por ZIP
+│   ├── favorites_originals/  # fotografías fuente de la galería consolidada
+│   └── spatial/              # límites para la asignación de corporaciones
+├── 2_Iniciar_procesamiento.bat
+├── 3_output/                 # ejecuciones históricas autocontenidas
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── PROCESSING_WORKFLOW.md
 │   ├── DATA_DICTIONARY.md
 │   └── OPERATION_MANUAL.md
 ├── processing/
-│   ├── input/
-│   │   ├── favorites_originals/
-│   │   ├── raw/
-│   │   └── spatial/
+│   ├── .state/active_reports/ # reportes de la publicación activa
 │   ├── red_otus_pipeline/
 │   │   ├── resources/
 │   │   ├── cli.py
@@ -35,7 +44,10 @@ dashboard-red-otus/
 │   │   ├── engine.py
 │   │   ├── gallery.py
 │   │   ├── gui.py
+│   │   ├── history.py
 │   │   ├── input_inspection.py
+│   │   ├── layout.py
+│   │   ├── source_archives.py
 │   │   ├── packaging.py
 │   │   ├── deployment.py
 │   │   ├── quality.py
@@ -47,14 +59,6 @@ dashboard-red-otus/
 │   ├── pyproject.toml
 │   ├── requirements.lock.txt
 │   └── validate_release.py
-├── processing_reports/
-│   ├── quality_report.html
-│   ├── quality_report.json
-│   ├── quality_issues.parquet
-│   ├── quality_issues.csv
-│   ├── gallery_optimization.json
-│   ├── gallery_optimization.csv
-│   └── project_summary.csv
 └── dashboard/
     ├── app.R
     ├── dashboard_functions.R
@@ -73,7 +77,10 @@ dashboard-red-otus/
 Wildlife Insights
        │
        ▼
-CSV y límites geográficos
+ZIP original y límites geográficos
+       │
+       ▼
+Catálogo local, verificación SHA-256 y preparación persistente segura
        │
        ▼
 Validación y parametrización en la GUI
@@ -81,9 +88,13 @@ Validación y parametrización en la GUI
        ▼
 Normalización y control de calidad
        │
-       ├──► Datos validados
-       ├──► Productos precalculados
-       ├──► Informes locales en processing_reports/
+       ▼
+Resultado en 3_output/<ejecución>/ (datos validados, productos e informes)
+       │
+       ▼
+Selección y activación del histórico en Publicación y galería
+       │
+       ├──► Informes activos en processing/.state/active_reports/
        └──► Publicación aprobada en dashboard/data/
                     │
                     ▼
@@ -101,15 +112,15 @@ público.
 
 ### 4.1 Entrada
 
-Contiene los CSV descargados de Wildlife Insights y el shapefile usado para asociar instalaciones de cámaras con corporaciones. Los archivos de entrada se conservan sin modificaciones para mantener trazabilidad.
+Contiene los CSV descargados de Wildlife Insights y el shapefile usado para asociar eventos de muestreo (deployments) con corporaciones. Los archivos de entrada se conservan sin modificaciones para mantener trazabilidad.
 
 ### 4.2 Datos validados
 
 Los archivos de `dashboard/data/validated_data/` forman el modelo analítico base:
 
 - Una tabla de hechos con observaciones.
-- Dimensiones de proyecto, evento, instalación y taxonomía.
-- Una relación entre instalaciones y corporaciones.
+- Dimensiones de proyecto, temporada, evento de muestreo y taxonomía.
+- Una relación entre eventos de muestreo y corporaciones.
 
 Esta capa conserva el detalle necesario para auditoría y consultas controladas.
 Los conteos de cada actualización se registran en `manifest.json`; no son una
@@ -123,7 +134,7 @@ Los archivos de `dashboard/data/dashboard_outputs/` contienen resultados precalc
 - Indicadores operativos y de biodiversidad.
 - Ranking y métricas por especie.
 - Patrones horarios de actividad.
-- Información de cámaras para el mapa.
+- Información de eventos de muestreo para el mapa.
 
 El dashboard evita reconstruir estos cálculos en cada interacción.
 
@@ -139,7 +150,7 @@ El manifiesto ubicado en `dashboard/data/` registra:
 - Resumen de situaciones de calidad y decisiones aplicadas.
 
 Los reportes detallados y el resumen operativo se publican por separado en
-`processing_reports/`. Esta separación evita incorporarlos al despliegue del
+`processing/.state/active_reports/`. Esta separación evita incorporarlos al despliegue del
 dashboard y mantiene la trazabilidad disponible para la GUI y la revisión local.
 
 ## 5. Componentes de procesamiento
@@ -148,7 +159,11 @@ dashboard y mantiene la trazabilidad disponible para la GUI y la revisión local
 |---|---|
 | `config.py` | Define parámetros y valida combinaciones permitidas. |
 | `input_inspection.py` | Revisa archivos mínimos y construye el catálogo de proyectos. |
-| `engine.py` | Ejecuta transformación, cálculos y publicación. |
+| `layout.py` | Define las rutas operativas y resuelve las del proyecto. |
+| `source_archives.py` | Inspecciona, importa y prepara los ZIP de Wildlife Insights. |
+| `engine.py` | Ejecuta la transformación y los cálculos, valida el resultado y lo entrega al histórico o al destino indicado. |
+| `history.py` | Conserva y cataloga resultados, y gestiona su activación local. |
+| `gallery.py` | Optimiza las fotografías y publica la galería de forma independiente. |
 | `quality.py` | Clasifica y registra situaciones de calidad. |
 | `reports.py` | Genera resúmenes y el reporte HTML. |
 | `validation.py` | Comprueba integridad, relaciones, rangos y cobertura. |
@@ -160,7 +175,7 @@ dashboard y mantiene la trazabilidad disponible para la GUI y la revisión local
 ## 6. Componentes del dashboard
 
 - `app.R` define la interfaz, filtros, reactividad, descargas y composición visual.
-- `dashboard_functions.R` reúne validación de insumos, preparación de tablas, mapas y gráficas.
+- `dashboard_functions.R` reúne la comprobación de la publicación aprobada y las funciones de lectura, tablas, mapas, gráficas y exportación.
 - `data/` contiene exclusivamente la publicación requerida por la aplicación.
 - `spatial/` contiene los límites empleados en el mapa.
 - `www/` almacena estilos, fuentes, logos, galería y recursos del navegador.
@@ -177,17 +192,20 @@ Los productos analíticos se calculan en Python para evitar repetir operaciones 
 
 Parquet reduce espacio, conserva tipos y permite leer columnas específicas. Esto disminuye memoria y tiempo de lectura frente a archivos planos equivalentes.
 
-### Publicación transaccional
+### Procesamiento histórico y activación transaccional
 
-La ejecución se construye primero en un directorio temporal. Solo después de validar contratos y productos se reemplaza la publicación anterior. Si el proceso falla o se cancela, los datos vigentes permanecen disponibles.
+La ejecución se construye primero en un directorio temporal y, después de
+validar contratos y productos, se conserva en `3_output/`. Esta etapa
+no modifica la publicación activa. El reemplazo solo ocurre cuando el usuario
+selecciona una ejecución histórica y confirma su activación.
 
 La activación sigue esta secuencia:
 
 1. Python crea directorios `staging` separados para datos e informes.
-2. Escribe los productos y calcula tamaño y SHA-256.
-3. Valida archivos, columnas, claves, rangos y cobertura analítica.
+2. Copia desde la ejecución histórica previamente aprobada.
+3. Valida huellas, archivos, columnas, claves, rangos y cobertura analítica.
 4. Renombra temporalmente la publicación vigente como respaldo.
-5. Activa los nuevos directorios mediante una operación de reemplazo.
+5. Reemplaza por separado los directorios activos de datos e informes.
 6. Si falla cualquiera de los dos reemplazos, restaura ambos respaldos.
 7. Elimina los directorios temporales y el respaldo cuando la activación concluye.
 
@@ -208,21 +226,24 @@ interfaz principal.
 
 ## 8. Límites de despliegue
 
-El pipeline se ejecuta en un entorno local autorizado y publica los datos de la
-aplicación en `dashboard/data/`; los informes permanecen en
-`processing_reports/`. El despliegue del dashboard debe incluir:
+El pipeline se ejecuta en un entorno local autorizado y conserva sus resultados
+en `3_output/`. La activación seleccionada publica los datos de la
+aplicación en `dashboard/data/` y sincroniza los informes en
+`processing/.state/active_reports/`. El despliegue del dashboard debe incluir:
 
 - `app.R`
 - `dashboard_functions.R`
 - `.Rprofile`
 - `renv.lock`
+- `renv/activate.R`
+- `renv/settings.json`
 - `data/`
 - `spatial/`
 - `www/`
 
 La carpeta `processing/` no es necesaria para ejecutar una publicación ya
 generada en Posit Connect o Shiny Server, pero sí para producir futuras
-actualizaciones. La carpeta `processing_reports/` tampoco debe incluirse en el
+actualizaciones. La carpeta `processing/.state/active_reports/` tampoco debe incluirse en el
 despliegue.
 
 La configuración particular de la infraestructura institucional -Docker,
@@ -231,20 +252,26 @@ se administra como documentación y configuración operativa interna. No forma
 parte del código público porque depende del servidor autorizado y puede contener
 información sensible.
 
+En Docker, el código y las dependencias de R se actualizan mediante una imagen.
+El paquete de actualización de la GUI contiene los datos, la galería y los
+límites opcionales que administra el actualizador del servidor.
+
 ## 9. Distribución del trabajo entre Python y R
 
 Python ejecuta la lectura masiva, normalización temporal y taxonómica,
-asociación con instalaciones, asignación de corporación, intervalos de
+asociación con eventos de muestreo, asignación de corporación, intervalos de
 independencia, números de Hill, ocupación, frecuencia, diurnalidad, actividad
 horaria, rankings, control de calidad y publicación. Estos resultados se
-materializan por alcance global, proyecto y corporación, por evento y por
+materializan por alcance global, proyecto y corporación, por temporada y por
 intervalo.
 
 R valida el manifiesto, lee únicamente las columnas necesarias, aplica los
 filtros seleccionados y compone la presentación. La aplicación genera las
-tablas, gráficas, mapa, galería, archivos CSV y libro Excel a partir de los
-productos publicados. El mapa y la galería utilizan recursos locales de
-`spatial/` y `www/images/favorites/`.
+tablas, gráficas, mapa, galería, libros Excel homogéneos y la captura PNG de la
+vista a partir de los productos publicados. El mapa y la galería utilizan
+recursos locales de `spatial/` y `www/images/favorites/`.
+La vista de actividad usa el agregado horario publicado y puede calcularlo
+a partir de los registros validados si falta el agregado para la vista.
 
 La galería resuelve las fotografías en tiempo de ejecución. Las vistas
 globales leen `www/images/favorites/General/`, las vistas de proyecto leen la
@@ -252,12 +279,12 @@ carpeta cuyo nombre coincide con el `project_id` y las vistas de corporación
 combinan las carpetas de sus proyectos. Esta convención permite incorporar
 proyectos nuevos sin modificar el código. Cuando no existe contenido para el
 alcance aplicado, la interfaz informa la ruta que el operador debe preparar.
-Al iniciar la aplicación, un inventario se escribe en la consola de R: resume
-los proyectos con y sin fotografías y cuenta los archivos disponibles en cada
-carpeta. Este diagnóstico no interrumpe ni ocupa espacio en la interfaz web.
+La disponibilidad de fotografías se revisa en la GUI de procesamiento, donde
+el operador puede filtrar los proyectos con y sin imágenes y consultar los
+resultados de la optimización.
 
 Los originales seleccionados se conservan fuera del paquete desplegable, en
-`processing/input/favorites_originals/`. El módulo `gallery.py` crea las copias
+`1_input/favorites_originals/`. El módulo `gallery.py` crea las copias
 web optimizadas y mantiene una huella de los originales para evitar
 recompresiones sucesivas. El dashboard continúa leyendo únicamente
 `www/images/favorites/`, por lo que esta preparación no añade trabajo al

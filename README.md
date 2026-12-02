@@ -1,6 +1,6 @@
 # Dashboard Red OTUS 2026
 
-Solución para validar, transformar, analizar y visualizar datos de fototrampeo de la Red OTUS. La publicación 2026 integra un pipeline en Python y un dashboard unificado en R Shiny para consultas por proyecto, corporación y evento de muestreo.
+Solución para validar, transformar, analizar y visualizar datos de fototrampeo de la Red OTUS. La publicación 2026 integra un pipeline en Python y un dashboard unificado en R Shiny para consultas por proyecto, corporación y temporada de muestreo.
 
 ## Alcance
 
@@ -16,17 +16,17 @@ Los cálculos de mayor costo se realizan previamente en Python. R consume produc
 
 ```text
 dashboard-red-otus/
+├── 1_input/               ZIP, iniciativas, fotografías y límites geográficos
+├── 2_Iniciar_procesamiento.bat Acceso principal a la interfaz gráfica
+├── 3_output/              Resultados históricos autocontenidos y reportes
 ├── docs/                  Documentación técnica y operativa
-├── processing/            Pipeline, GUI, validaciones e insumos
-│   ├── input/raw/         CSV descargados de Wildlife Insights
-│   ├── input/spatial/     Límites geográficos para asignación espacial
+├── processing/            Pipeline, GUI, validaciones y estado técnico
 │   ├── red_otus_pipeline/ Código fuente del procesamiento
 │   │   ├── packaging.py   Validación y empaquetado de actualizaciones
 │   │   └── deployment.py  Cliente de publicación controlada por SSH
 │   ├── tests/             Pruebas automatizadas de reglas y publicación
 │   ├── run_gui.py         Inicio portable de la interfaz gráfica
 │   └── validate_release.py Validación independiente de la publicación
-├── processing_reports/    Informes locales de calidad y operación
 └── dashboard/             Aplicación R Shiny
     ├── app.R              Interfaz y lógica reactiva
     ├── dashboard_functions.R Lectura, validación y visualizaciones
@@ -46,31 +46,40 @@ dashboard-red-otus/
    python -m pip install -e processing --no-deps
    ```
 
-2. Elimine el contenido operativo anterior de `processing/input/raw/`, sin
-   borrar el archivo `.gitkeep` cuando esté visible.
-3. Solicite en Wildlife Insights la descarga completa de la iniciativa,
-   descargue el archivo ZIP, descomprímalo y copie únicamente los CSV
-   resultantes en `processing/input/raw/`. No procese directamente el ZIP.
+2. Solicite en Wildlife Insights la descarga completa de la iniciativa y
+   conserve el archivo ZIP original en `1_input/`. Puede mantener
+   allí varias descargas; no es necesario descomprimirlas ni mezclar sus CSV.
+3. Abra `2_Iniciar_procesamiento.bat` en la raíz. En la pestaña **Procesamiento de datos** seleccione el ZIP
+   por su nombre o utilice **Importar archivo ZIP…**. Pulse **Validar y preparar insumo**
+   para comprobar su integridad y estructura, calcular su SHA-256 y conservar
+   los CSV requeridos en `1_input/initiatives/`.
 4. Confirme que los componentes de `CAR_MPIO` sean idénticos en
-   `processing/input/spatial/` y `dashboard/spatial/`.
-5. Agregue las fotografías originales en `processing/input/favorites_originals/`
-   y use la GUI para publicar copias optimizadas en
+   `1_input/spatial/` y `dashboard/spatial/`.
+5. Agregue las fotografías originales en `1_input/favorites_originals/`
+   y use la pestaña **Publicación y galería** para publicar copias optimizadas en
    `dashboard/www/images/favorites/`. La carpeta `General` alimenta las vistas
    globales y cada carpeta nombrada con un `project_id` alimenta ese proyecto y
    su corporación.
-6. Ejecute `python processing/run_gui.py`.
-7. Valide la entrada, configure el alcance y publique los datos.
-8. Abra `dashboard/app.R` en RStudio, seleccione **Run App** y revise los datos, filtros, imágenes, mapas y descargas.
-9. En la sección **Preparación de la actualización para el servidor**, valide el contenido, confirme la revisión local y genere el ZIP junto con su archivo `.sha256`. Los polígonos espaciales solo se incluyen cuando la opción correspondiente se selecciona expresamente.
-10. Cuando exista una ventana institucional autorizada, use **Comprobar conexión** y luego **Transferir y activar actualización**. La GUI valida la identidad del servidor, publica el paquete y confirma la release activa y la respuesta HTTP. La reversión queda disponible como medida de recuperación.
+6. Indique el nombre de la iniciativa, configure el alcance
+   y procese los datos. La GUI conservará automáticamente una copia
+   autocontenida en `3_output/` con datos, reportes y trazabilidad.
+   Desde **Publicación de datos** puede buscar otra ejecución y
+   activarla de forma segura en `dashboard/data/` sin modificar su copia maestra.
+   El catálogo muestra el tamaño de cada ejecución y permite editar su etiqueta
+   o eliminar, con confirmación, únicamente resultados que no estén activos.
+7. Abra `dashboard/dashboard_red_otus_2026.Rproj` en RStudio y ejecute `app.R` con **Run App**. Revise los datos, filtros, imágenes, mapas y descargas.
+8. En la pestaña **Despliegue institucional**, valide el contenido, confirme la revisión local y genere el ZIP junto con su archivo `.sha256`. Los polígonos espaciales solo se incluyen cuando la opción correspondiente se selecciona expresamente.
+9. Cuando exista una ventana institucional autorizada, use **Comprobar conexión** y luego **Transferir y activar actualización**. La GUI valida la identidad del servidor, publica el paquete y confirma qué versión queda activa y si el dashboard responde con HTTP 200. La reversión queda disponible como medida de recuperación.
 
-Para preparar R por primera vez:
+Para preparar R por primera vez, abra el archivo `.Rproj` del paso 7 y
+restaure las dependencias desde la consola de RStudio.
 
-```powershell
-Rscript -e "renv::restore(project='dashboard', prompt=FALSE)"
+```r
+renv::restore(prompt = FALSE)
 ```
 
-La publicación es transaccional: una ejecución incompleta no reemplaza los datos aprobados previamente.
+El procesamiento y la activación son decisiones separadas: una ejecución nueva
+se conserva en el histórico y no reemplaza los datos aprobados previamente.
 
 La actualización de insumos es una operación manual y controlada, prevista
 aproximadamente entre dos y cinco veces al año. El responsable inicia la GUI,
@@ -81,11 +90,11 @@ despliegue datos sin intervención.
 ## Flujo de actualización segura
 
 El procesador construye los once archivos Parquet y los informes en carpetas
-temporales. Antes de activar una actualización, comprueba la estructura esperada
-de los datos, las relaciones entre tablas, los intervalos solicitados y las
-huellas de los archivos. La carpeta `dashboard/data/` solo se reemplaza cuando
-todas las validaciones terminan correctamente. Si el usuario detiene la
-ejecución o se presenta un error, la publicación anterior continúa disponible.
+temporales, valida la estructura, las relaciones, los intervalos y las huellas,
+y conserva el resultado en `3_output/`. Solo cuando el usuario elige
+**Activar datos en el dashboard** se preparan y validan copias para reemplazar
+transaccionalmente `dashboard/data/` y `processing/.state/active_reports/`. Si el proceso o la
+activación fallan, la publicación anterior continúa disponible.
 
 Cada publicación aprobada registra en `manifest.json` sus conteos, parámetros,
 tiempos, versiones y huellas SHA-256. Estas cifras dependen de los insumos y no
@@ -99,10 +108,16 @@ manifiesto aprobado de datos, los hashes de los Parquet y el manifiesto de la
 galería antes de habilitar la creación. El resultado contiene `data/`,
 `favorites/`, `spatial/` cuando se solicita, `RELEASE.json` y `FILES.sha256`.
 También se genera un archivo `.zip.sha256` para comprobar la transferencia.
+Los datos activos y el ZIP tienen tamaños distintos. El ZIP comprimido incluye
+la galería publicada y, si se eligieron, los límites geográficos. La GUI muestra
+el desglose en **Detalles de los datos** y **Detalles del ZIP**.
 
-Los paquetes se guardan por defecto en `internal_deployment/packages/`, dentro
-de la copia institucional del proyecto pero excluidos de Git. La última carpeta
-seleccionada queda recordada para las siguientes ejecuciones. No se incluyen
+El paquete vigente y su archivo `.sha256` se guardan en la ruta fija
+`internal_deployment/packages/`, dentro de la copia institucional del proyecto
+pero excluidos de Git. El nombre incorpora la etiqueta de la publicación activa
+y cada creación sustituye de forma transaccional el par anterior administrado
+por la herramienta; así se conserva un único paquete listo para desplegar. La
+GUI lo selecciona automáticamente en la sección del servidor. No se incluyen
 archivos RAW, informes de calidad, código fuente ni imágenes Docker.
 
 La publicación semiautomática utiliza servidor, puerto, usuario y contraseña.
@@ -126,43 +141,28 @@ renv::restore(prompt = FALSE)
 stopifnot(renv::status()$synchronized)
 ```
 
-Después reinicie la sesión de R y despliegue desde la carpeta `dashboard`:
+Después reinicie la sesión de R. Para publicar por consola, ejecute desde la
+carpeta `dashboard` con `rsconnect` disponible y una cuenta ya registrada. Use el nombre de cuenta y de servidor
+que muestra `rsconnect::accounts()`.
 
 ```r
 rsconnect::deployApp(
   appDir = ".",
   appName = "dashboard_red_otus_2026",
   account = "<cuenta_posit_connect>",
-  server = "connect.posit.cloud",
-  dependencyResolution = "renv"
+  server = "<servidor_configurado>"
 )
 ```
 
-Si RStudio se abrió desde la raíz del repositorio y no desde el archivo
-`.Rproj`, cargue explícitamente el entorno antes de desplegar:
-
-```r
-deploy_dashboard <- rsconnect::deployApp
-renv::load("dashboard")
-stopifnot(renv::status(project = "dashboard")$synchronized)
-
-deploy_dashboard(
-  appDir = "dashboard",
-  appName = "dashboard_red_otus_2026",
-  account = "<cuenta_posit_connect>",
-  server = "connect.posit.cloud",
-  dependencyResolution = "renv"
-)
-```
-
-No se recomienda agregar `renv.lock` a `.rscignore` ni utilizar
-`dependencyResolution = "library"` para una publicación estable, ya que ambas
-alternativas omiten el entorno congelado y pueden producir diferencias entre el
-equipo local y Posit Connect.
+Conserve `renv.lock` en el paquete y deje que `rsconnect` use la resolución
+predeterminada de dependencias. La opción `dependencyResolution = "library"`
+usa la biblioteca instalada en lugar del entorno congelado. Consulte la
+[referencia de rsconnect](https://rstudio.github.io/rsconnect/reference/deployApp.html).
 
 En el diálogo de publicación de RStudio deben incluirse `.Rprofile`, `app.R`,
-`dashboard_functions.R`, `renv.lock`, `data/`, `spatial/` y `www/`. No se deben
-incorporar `processing/`, `processing_reports/`, `.Rproj.user/`, `.Rhistory` ni
+`dashboard_functions.R`, `renv.lock`, `renv/activate.R`, `renv/settings.json`,
+`data/`, `spatial/` y `www/`. No se deben
+incorporar `processing/`, `processing/.state/`, `1_input/`, `3_output/`, `.Rproj.user/`, `.Rhistory` ni
 la biblioteca local `renv/library/`.
 
 ## Despliegue institucional
@@ -172,6 +172,10 @@ configuración concreta del servidor -contenedores, proxy inverso, HTTPS, DNS,
 credenciales, rutas y scripts de actualización- depende de la infraestructura
 autorizada por el Instituto y se administra fuera de este repositorio. El código
 público no incluye secretos ni datos operativos.
+
+La imagen Docker lleva el código de la aplicación y sus dependencias. El ZIP que
+genera la GUI actualiza los datos, la galería y, opcionalmente, los límites
+geográficos mediante el actualizador instalado en el servidor.
 
 Antes de declarar estable un despliegue institucional se debe comprobar, en el
 servidor de destino, el arranque de la aplicación, WebSocket, filtros, mapas,

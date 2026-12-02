@@ -1,7 +1,13 @@
 # Datos de operación y resultados generados
-/processing/input/raw/*
-/processing/input/spatial/*
-/processing/input/favorites_originals/*
+/processing/.work/*
+/processing/.state/*
+/1_input/*
+!/1_input/spatial/
+/1_input/spatial/*
+/3_output/*
+# Compatibilidad temporal con instalaciones que aún no han abierto la GUI nueva
+/input/*
+/output/*
 /dashboard/spatial/*
 /dashboard/data/*
 /processing_reports/*
@@ -75,11 +81,10 @@ Thumbs.db
 
 # Conservar archivos guía dentro de directorios ignorados
 !**/.gitkeep
-!/processing/input/spatial/.gitkeep
-!/processing/input/favorites_originals/.gitkeep
-!/processing/input/raw/.gitkeep
+!/1_input/.gitkeep
+!/1_input/spatial/.gitkeep
+!/3_output/.gitkeep
 !/dashboard/data/.gitkeep
 !/dashboard/spatial/.gitkeep
 !/dashboard/www/images/favorites/.gitkeep
-!/processing_reports/.gitkeep
 .Rproj.user

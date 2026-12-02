@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import traceback
 import webbrowser
@@ -13,10 +14,10 @@ from pathlib import Path
 
 import pandas as pd
 from PySide6.QtCore import QDate, QObject, QSettings, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QIcon
+from PySide6.QtGui import QCloseEvent, QIcon, QTextOption
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox,
-    QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QTabBar, QTabWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
@@ -35,12 +36,28 @@ from .deployment import (
 )
 from .engine import run_pipeline
 from .gallery import GalleryCancelled, GalleryConfig, optimize_gallery, summarize_gallery_projects
+from .history import (
+    HistoricalCatalog,
+    activate_historical_execution,
+    delete_historical_execution,
+    load_historical_catalog,
+    rename_historical_execution,
+)
 from .input_inspection import InputInspection, inspect_input
+from .layout import migrate_legacy_layout
 from .packaging import (
     PackageCancelled,
     UpdatePackageConfig,
     create_update_package,
     inspect_update_sources,
+    publication_data_context,
+)
+from .source_archives import (
+    ArchiveEntry,
+    PreparedArchive,
+    import_source_archive as copy_source_archive,
+    list_source_archives,
+    prepare_source_archive,
 )
 
 
@@ -52,6 +69,9 @@ INTERVALS = (
     ("1 hora", 60, "Aplica una separación mínima de una hora."),
     ("24 horas", 1440, "Aplica una separación mínima de 24 horas."),
 )
+UUID_PATTERN = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}"
+)
 
 
 def _format_duration(seconds: float) -> str:
@@ -61,12 +81,17 @@ def _format_duration(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
-def _format_integer(value: int | float) -> str:
-    return f"{int(value):,}".replace(",", ".")
+def _format_integer(value: object) -> str:
+    """Estándar colombiano: punto como separador de miles (12.361)."""
+    try:
+        return f"{int(float(value)):,}".replace(",", ".")
+    except (TypeError, ValueError):
+        return str(value)
 
 
 def _format_percent(value: float) -> str:
-    return f"{value:.1f}".replace(".", ",") + " %"
+    """Estándar del proyecto: dos decimales, coma decimal y espacio antes de %."""
+    return _format_decimal(float(value), 2) + " %"
 
 
 def _format_decimal(value: float, digits: int = 1) -> str:
@@ -84,6 +109,42 @@ def _format_file_size(value: int | float) -> str:
     return f"{size:.1f} GB".replace(".", ",")
 
 
+def _compact_archive_name(value: str) -> str:
+    """Abrevia identificadores técnicos de Wildlife Insights solo para la vista."""
+
+    name = Path(value).name
+    compact = UUID_PATTERN.sub("<uuid>", name)
+    initiative = re.search(r"(initiative-\d+_data)(?:\.zip)?$", compact, re.IGNORECASE)
+    if name.casefold().startswith("production_") and initiative:
+        return f"Wildlife Insights · <uuid> · {initiative.group(1)}.zip"
+    return compact
+
+
+def _publication_details(name: str, context: dict, cutoff: object = "") -> str:
+    start = context.get("start_date")
+    cutoff = context.get("cutoff_date") or cutoff
+    period = f"Periodo: {start} a {cutoff}" if start and cutoff else f"Corte: {cutoff or 'no informado'}"
+    projects = context.get("project_count")
+    size = context.get("data_size_bytes")
+    source = context.get("source_archive")
+    details = [f"Conjunto: {name or 'no informado'}", period]
+    if isinstance(projects, int):
+        details.append(f"Proyectos publicados: {_format_integer(projects)}")
+    if isinstance(size, int):
+        details.append(f"Archivos Parquet de datos: {_format_file_size(size)}")
+    details.append(f"Origen: {_compact_archive_name(source) if source else 'no registrado'}")
+    if context.get("processed_at_utc"):
+        details.append(f"Procesado: {_format_server_datetime(context['processed_at_utc'])}")
+    return "\n".join(details)
+
+
+def _publication_identity(name: str, context: dict, cutoff: object = "") -> str:
+    source = context.get("source_archive")
+    cutoff = context.get("cutoff_date") or cutoff
+    origin = _compact_archive_name(source) if source else (f"corte {cutoff}" if cutoff else "")
+    return " · ".join(part for part in (name, origin) if part) or "Conjunto no identificado"
+
+
 def _format_server_datetime(value: object) -> str:
     """Presenta una fecha del servidor en formato local legible."""
 
@@ -91,7 +152,7 @@ def _format_server_datetime(value: object) -> str:
     if not text:
         return "no disponible"
     try:
-        parsed = datetime.fromisoformat(text)
+        parsed = datetime.fromisoformat(text).astimezone()
         timezone = parsed.strftime("UTC%z")
         if len(timezone) == 8:
             timezone = f"{timezone[:6]}:{timezone[6:]}"
@@ -140,6 +201,33 @@ def _show_dialog(
     return QMessageBox.StandardButton(box.exec())
 
 
+def _show_deployment_dialog(parent: QWidget, title: str, text: str, *, confirm: bool = False) -> bool:
+    """Mantiene legibles los datos comparativos y los detalles técnicos largos."""
+
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    layout = QVBoxLayout(dialog)
+    message = QPlainTextEdit(dialog, readOnly=True)
+    message.setPlainText(text)
+    message.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    message.setAccessibleName(title)
+    layout.addWidget(message)
+    buttons = QDialogButtonBox(dialog)
+    accept = buttons.addButton(
+        "Confirmar" if confirm else "Aceptar", QDialogButtonBox.ButtonRole.AcceptRole
+    )
+    if confirm:
+        cancel = buttons.addButton("Cancelar", QDialogButtonBox.ButtonRole.RejectRole)
+        accept.setAutoDefault(False)
+        cancel.setDefault(True)
+        cancel.setFocus()
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    dialog.resize(650, min(520, max(240, 90 + 17 * len(text.splitlines()))))
+    return dialog.exec() == QDialog.DialogCode.Accepted
+
+
 class ScrollSafeDateEdit(QDateEdit):
     """Evita que la rueda del ratón cambie una fecha accidentalmente."""
 
@@ -183,7 +271,7 @@ def _resources_dir() -> Path:
 
 
 class ProjectSelectionDialog(QDialog):
-    """Permite buscar y seleccionar los proyectos que se publicarán."""
+    """Permite buscar y seleccionar los proyectos que se incluirán en el procesamiento."""
 
     def __init__(self, projects, selected: set[str], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -202,7 +290,7 @@ class ProjectSelectionDialog(QDialog):
         controls.addWidget(clear_all)
         layout.addLayout(controls)
         self.table = QTableWidget(len(projects), 5)
-        self.table.setHorizontalHeaderLabels(["Procesar", "ID", "Proyecto", "Eventos", "Corporación estimada"])
+        self.table.setHorizontalHeaderLabels(["Procesar", "ID", "Proyecto", "Temporadas", "Corporación estimada"])
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -256,6 +344,7 @@ class GallerySummaryDialog(QDialog):
         result: dict,
         projects: list[dict] | None = None,
         parent: QWidget | None = None,
+        known_names: dict[str, str] | None = None,
     ) -> None:
         super().__init__(parent)
         summary = result["summary"]
@@ -293,12 +382,12 @@ class GallerySummaryDialog(QDialog):
         detail = QLabel(
             "La tabla distingue las fotografías disponibles por proyecto. Si un archivo presenta un error, "
             "la columna Resultado de revisión muestra su nombre y la causa para facilitar su reemplazo o eliminación. "
-            "El detalle por archivo también queda disponible en processing_reports/gallery_optimization.csv.",
+            "El detalle por archivo también queda disponible en los reportes de la publicación activa.",
             objectName="hint",
         )
         detail.setWordWrap(True)
         layout.addWidget(detail)
-        project_rows = summarize_gallery_projects(result, projects)
+        project_rows = summarize_gallery_projects(result, projects, known_names)
         self.dashboard_project_ids = {
             str(project.get("project_id", "")) for project in (projects or [])
         }
@@ -331,9 +420,12 @@ class GallerySummaryDialog(QDialog):
                 item["images"], item["optimized"], item["reused"], item["errors"], item["observations"],
             )
             for column, value in enumerate(values):
-                cell = QTableWidgetItem(str(value))
-                if column == 7:
-                    cell.setToolTip(str(value))
+                text = _format_integer(value) if column in (3, 4, 5, 6) else str(value)
+                cell = QTableWidgetItem(text)
+                if column in (3, 4, 5, 6):
+                    cell.setData(Qt.ItemDataRole.UserRole, int(value))
+                if column in (1, 7):
+                    cell.setToolTip(text)
                 self.table.setItem(row, column, cell)
         for column in (1, 2, 7):
             self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
@@ -352,7 +444,7 @@ class GallerySummaryDialog(QDialog):
         """Filtra el resumen entre proyectos con y sin fotografías disponibles."""
         for row in range(self.table.rowCount()):
             project_id = self.table.item(row, 0).text()
-            image_count = int(self.table.item(row, 3).text() or 0)
+            image_count = int(self.table.item(row, 3).data(Qt.ItemDataRole.UserRole) or 0)
             is_dashboard_project = project_id in self.dashboard_project_ids
             if index == 0:
                 hidden = not is_dashboard_project
@@ -396,6 +488,36 @@ class PipelineWorker(QObject):
             self.completed.emit(result)
         except ProcessingCancelled:
             self.cancelled.emit()
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+        finally:
+            self.finished.emit()
+
+
+class HistoryActivationWorker(QObject):
+    """Activa una ejecución histórica sin bloquear la interfaz."""
+
+    progress = Signal(float, str)
+    completed = Signal(dict)
+    failed = Signal(str)
+    finished = Signal()
+
+    def __init__(self, execution_path: Path, data_path: Path, reports_path: Path) -> None:
+        super().__init__()
+        self.execution_path = execution_path
+        self.data_path = data_path
+        self.reports_path = reports_path
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            result = activate_historical_execution(
+                self.execution_path,
+                self.data_path,
+                self.reports_path,
+                lambda value, message: self.progress.emit(value, message),
+            )
+            self.completed.emit(result)
         except Exception:
             self.failed.emit(traceback.format_exc())
         finally:
@@ -476,7 +598,7 @@ class PackageWorker(QObject):
 
 
 class DeploymentWorker(QObject):
-    """Ejecuta consultas y publicaciones SSH sin bloquear la interfaz."""
+    """Ejecuta comprobaciones, publicaciones y reversiones SSH en segundo plano."""
 
     progress = Signal(int, int, str)
     log = Signal(str)
@@ -500,13 +622,18 @@ class DeploymentWorker(QObject):
         self.package_path = package_path
         self.audit_dir = audit_dir
         self._cancel_event = threading.Event()
+        self._remote_activation_started = False
 
     def cancel(self) -> None:
-        self._cancel_event.set()
+        """Permite detener la tarea antes de que comience la activación remota."""
+        if not self._remote_activation_started:
+            self._cancel_event.set()
 
     def _progress(self, current: int, total: int, message: str) -> None:
         if self._cancel_event.is_set():
             raise DeploymentCancelled()
+        if total == 0:
+            self._remote_activation_started = True
         self.progress.emit(current, total, message)
 
     @Slot()
@@ -576,11 +703,33 @@ class PipelineWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.root_path = _project_root()
+        self.layout_migration_warnings = migrate_legacy_layout(self.root_path)
+        self.source_catalog_path = self.root_path / "1_input"
+        self.source_initiatives_path = self.source_catalog_path / "initiatives"
+        self.history_root_path = self.root_path / "3_output"
+        self.active_data_path = self.root_path / "dashboard" / "data"
+        self.active_reports_path = self.root_path / "processing" / ".state" / "active_reports"
+        self.gallery_source_path = self.source_catalog_path / "favorites_originals"
+        self.spatial_source_path = self.source_catalog_path / "spatial"
+        for directory in (
+            self.source_catalog_path,
+            self.source_initiatives_path,
+            self.history_root_path,
+            self.active_reports_path,
+            self.gallery_source_path,
+            self.spatial_source_path,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.source_archives: tuple[ArchiveEntry, ...] = ()
+        self.prepared_source: PreparedArchive | None = None
         self.inspection: InputInspection | None = None
         self.selected_projects: set[str] = set()
         self.corporation_overrides: dict[str, str] = {}
         self.worker_thread: QThread | None = None
         self.worker: PipelineWorker | None = None
+        self.activation_thread: QThread | None = None
+        self.activation_worker: HistoryActivationWorker | None = None
+        self.history_catalog = HistoricalCatalog((), ())
         self.gallery_worker_thread: QThread | None = None
         self.gallery_worker: GalleryWorker | None = None
         self.package_worker_thread: QThread | None = None
@@ -588,6 +737,7 @@ class PipelineWindow(QMainWindow):
         self.deployment_worker_thread: QThread | None = None
         self.deployment_worker: DeploymentWorker | None = None
         self.last_result: dict | None = None
+        self.last_activation_result: dict | None = None
         self.last_gallery_result: dict | None = None
         self.last_package: dict | None = None
         self.package_validation: dict | None = None
@@ -606,6 +756,10 @@ class PipelineWindow(QMainWindow):
         self._build_ui()
         self._load_styles()
         self._connect_invalidation()
+        self.refresh_source_archives()
+        self.refresh_history_catalog()
+        for warning in self.layout_migration_warnings:
+            self._log(f"[MIGRACIÓN] {warning}")
         self._update_process_enabled()
         self._update_package_enabled()
         self._update_deployment_enabled()
@@ -630,38 +784,48 @@ class PipelineWindow(QMainWindow):
         header_layout.setContentsMargins(34, 22, 34, 22)
         title = QLabel(APP_NAME, objectName="appTitle", alignment=Qt.AlignmentFlag.AlignCenter)
         subtitle = QLabel(
-            "Valida los archivos descargados de Wildlife Insights, prepara el modelo de datos y publica los resultados que utiliza el dashboard.",
+            "Prepare los datos, gestione la publicación local y despliegue actualizaciones del Dashboard Red OTUS.",
             objectName="appSubtitle", alignment=Qt.AlignmentFlag.AlignCenter,
         )
         subtitle.setWordWrap(True)
-        self.workflow_status = QLabel(objectName="workflowStatus")
-        self.workflow_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.workflow_status.setWordWrap(True)
         header_layout.addWidget(title)
         header_layout.addWidget(subtitle)
-        header_layout.addWidget(self.workflow_status)
         root_layout.addWidget(header)
-        scroll = QScrollArea(widgetResizable=True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(24, 22, 24, 18)
-        content_layout.setSpacing(16)
-        self.paths_card = self._build_paths_card()
+        self.source_card = self._build_source_card()
+        # Alias conservado para coordinar el bloqueo de operaciones sin mostrar
+        # una segunda tarjeta de rutas técnicas al usuario.
+        self.paths_card = self.source_card
         self.parameters_card = self._build_parameters_card()
         self.execution_card = self._build_execution_card()
+        self.history_card = self._build_history_card()
         self.gallery_card = self._build_gallery_card()
         self.package_card = self._build_package_card()
         self.deployment_card = self._build_deployment_card()
-        content_layout.addWidget(self.paths_card)
-        content_layout.addWidget(self.parameters_card)
-        content_layout.addWidget(self.execution_card)
-        content_layout.addWidget(self.gallery_card)
-        content_layout.addWidget(self.package_card)
-        content_layout.addWidget(self.deployment_card)
-        scroll.setWidget(content)
-        root_layout.addWidget(scroll, 1)
+        self.main_tabs = QTabWidget(objectName="mainTabs")
+        self.main_tabs.tabBar().setObjectName("mainTabBar")
+        self.main_tabs.setDocumentMode(True)
+        self.main_tabs.setUsesScrollButtons(False)
+        self.main_tabs.tabBar().setExpanding(True)
+        self.main_tabs.addTab(
+            self._scroll_page(self.source_card, self.parameters_card, self.execution_card),
+            "1. Procesamiento de datos",
+        )
+        self.main_tabs.addTab(
+            self._scroll_page(self.history_card, self.gallery_card),
+            "2. Publicación y galería",
+        )
+        self.main_tabs.addTab(
+            self._scroll_page(self.package_card, self.deployment_card),
+            "3. Despliegue institucional",
+        )
+        self.main_tabs.setTabToolTip(0, "Preparar y procesar una descarga de Wildlife Insights")
+        self.main_tabs.setTabToolTip(1, "Activar resultados históricos y actualizar la galería")
+        self.main_tabs.setTabToolTip(2, "Crear el paquete y publicarlo en el servidor institucional")
+        # Cada sesión comienza en el inicio natural del flujo, sin reutilizar la
+        # última pestaña abierta en una ejecución anterior.
+        self.main_tabs.setCurrentIndex(0)
+        self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
+        root_layout.addWidget(self.main_tabs, 1)
         footer = QLabel(
             f"Versión {__version__} · Desarrollo: Cristian C. Acevedo · "
             "Supervisión: Angélica Diaz Pulido · Instituto Humboldt, 2026.",
@@ -671,28 +835,36 @@ class PipelineWindow(QMainWindow):
         footer.setContentsMargins(12, 10, 12, 12)
         root_layout.addWidget(footer)
         self.setCentralWidget(central)
-        self._refresh_workflow_status()
 
-    def _refresh_workflow_status(self) -> None:
-        if not hasattr(self, "workflow_status"):
-            return
-        gallery_ready = (self.root_path / "dashboard" / "www" / "images" / "favorites" / ".gallery_manifest.json").is_file()
-        deployed = bool(
-            self.last_server_result
-            and self.last_server_result.get("action") in {"deploy", "rollback"}
-            and self.last_server_result.get("status") in {"success", "rolled_back"}
-        )
-        steps = (
-            ("1 Insumos", self.inspection is not None),
-            ("2 Parámetros", self.inspection is not None and bool(self.selected_projects)),
-            ("3 Procesamiento", self.last_result is not None),
-            ("4 Galería", gallery_ready),
-            ("5 Paquete", self.last_package is not None),
-            ("6 Servidor", deployed),
-        )
-        self.workflow_status.setText(
-            "   →   ".join(f"{'✓' if ready else '•'} {label}" for label, ready in steps)
-        )
+    @staticmethod
+    def _scroll_page(*widgets: QWidget) -> QScrollArea:
+        """Crea un área de trabajo desplazable e independiente para una pestaña."""
+
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(24, 22, 24, 18)
+        layout.setSpacing(16)
+        for widget in widgets:
+            layout.addWidget(widget)
+        layout.addStretch(1)
+        scroll.setWidget(content)
+        return scroll
+
+    @Slot(int)
+    def _on_main_tab_changed(self, index: int) -> None:
+        """Actualiza la información contextual de la pestaña seleccionada."""
+
+        if index == 1:
+            self.refresh_history_catalog()
+            self._update_gallery_enabled()
+        elif index == 2:
+            self.refresh_history_catalog()
+            self._refresh_server_package_summary()
+            self._update_package_enabled()
+            self._update_deployment_enabled()
 
     def _card(self, title: str, description: str) -> tuple[QFrame, QVBoxLayout]:
         card = QFrame(objectName="card")
@@ -706,45 +878,69 @@ class PipelineWindow(QMainWindow):
         layout.addWidget(detail)
         return card, layout
 
-    def _build_paths_card(self) -> QWidget:
+    def _build_source_card(self) -> QWidget:
         card, layout = self._card(
-            "1. Ubicación y validación de los insumos",
-            "En esta sección se ubican y validan los archivos descargados de Wildlife Insights, el límite espacial de las corporaciones y las carpetas de publicación. La validación identifica los proyectos y comprueba que los insumos mínimos estén disponibles antes de procesarlos.",
+            "Carga y validación del insumo",
+            "Seleccione la descarga ZIP original de Wildlife Insights que desea procesar. "
+            "La herramienta verifica su integridad y estructura, calcula su huella SHA-256 y "
+            "conserva una copia validada de los CSV sin modificar el archivo original.",
         )
-        grid = QGridLayout()
-        grid.setColumnStretch(1, 1)
-        self.raw_path = QLineEdit(str(self.root_path / "processing" / "input" / "raw"))
-        self.output_path = QLineEdit(str(self.root_path / "dashboard" / "data"))
-        self.reports_path = QLineEdit(str(self.root_path / "processing_reports"))
-        self.shape_path = QLineEdit(str(self.root_path / "processing" / "input" / "spatial" / "CAR_MPIO.shp"))
-        self._path_row(grid, 0, "Ruta de la carpeta con los archivos CSV descargados de Wildlife Insights", self.raw_path, True)
-        self._path_row(grid, 1, "Carpeta de publicación para los datos procesados del dashboard", self.output_path, True)
-        self._path_row(grid, 2, "Carpeta para informes de calidad y resúmenes del procesamiento", self.reports_path, True)
-        self._path_row(grid, 3, "Archivo geográfico con los límites de las corporaciones ambientales", self.shape_path, False)
-        layout.addLayout(grid)
-        row = QHBoxLayout()
-        self.validate_button = QPushButton("Validar carpetas y cargar proyectos", objectName="successButton")
-        self.validation_status = QLabel("Pendiente de validación", objectName="hint")
-        self.validation_status.setWordWrap(True)
-        row.addWidget(self.validate_button)
-        row.addWidget(self.validation_status, 1)
+        row = QGridLayout()
+        row.setColumnStretch(1, 1)
+        label = QLabel("Archivo ZIP disponible en 1_input", objectName="fieldLabel")
+        label.setWordWrap(True)
+        self.source_archive_combo = QComboBox()
+        self._enable_searchable_combo(
+            self.source_archive_combo,
+            "Escriba parte del nombre del archivo ZIP…",
+        )
+        self.source_refresh_button = QPushButton("Actualizar lista de archivos")
+        self.source_import_button = QPushButton("Importar archivo ZIP…", objectName="successButton")
+        row.addWidget(label, 0, 0)
+        row.addWidget(self.source_archive_combo, 0, 1)
+        row.addWidget(self.source_refresh_button, 0, 2)
+        row.addWidget(self.source_import_button, 0, 3)
         layout.addLayout(row)
+        self.source_status = QLabel(
+            "No se ha seleccionado un conjunto de datos.", objectName="hint"
+        )
+        self.source_status.setWordWrap(True)
+        layout.addWidget(self.source_status)
+        controls = QHBoxLayout()
+        self.validate_button = QPushButton("Validar y preparar insumo", objectName="successButton")
+        self.validate_button.setEnabled(False)
+        self.validation_status = QLabel(
+            "Seleccione un archivo ZIP para revisar su contenido.", objectName="hint"
+        )
+        self.validation_status.setWordWrap(True)
+        controls.addWidget(self.validate_button)
+        controls.addWidget(self.validation_status, 1)
+        layout.addLayout(controls)
+
+        # Rutas que forman parte del contrato del proyecto. Se mantienen como
+        # objetos internos para reutilizar las validaciones existentes, pero no
+        # se exponen ni se permiten modificar desde la interfaz.
+        self.raw_path = QLineEdit()
+        self.raw_path.setReadOnly(True)
+        self.output_path = QLineEdit(str(self.active_data_path))
+        self.output_path.setReadOnly(True)
+        self.reports_path = QLineEdit(str(self.active_reports_path))
+        self.reports_path.setReadOnly(True)
+        self.history_path = QLineEdit(str(self.history_root_path))
+        self.history_path.setReadOnly(True)
+        self.shape_path = QLineEdit(
+            str(self.spatial_source_path / "CAR_MPIO.shp")
+        )
+        self.shape_path.setReadOnly(True)
+        self.source_refresh_button.clicked.connect(self.refresh_source_archives)
+        self.source_import_button.clicked.connect(self.import_source_archive)
+        self.source_archive_combo.currentIndexChanged.connect(self._on_source_archive_changed)
         self.validate_button.clicked.connect(self.validate_input)
         return card
 
-    def _path_row(self, grid: QGridLayout, row: int, label: str, field: QLineEdit, directory: bool) -> None:
-        caption = QLabel(label, objectName="fieldLabel")
-        caption.setWordWrap(True)
-        caption.setMaximumWidth(300)
-        button = QPushButton("Examinar…")
-        button.clicked.connect(lambda: self._browse(field, directory))
-        grid.addWidget(caption, row, 0)
-        grid.addWidget(field, row, 1)
-        grid.addWidget(button, row, 2)
-
     def _build_parameters_card(self) -> QWidget:
         card, layout = self._card(
-            "2. Parámetros del procesamiento",
+            "Parámetros del procesamiento",
             "En esta sección se define el periodo de análisis, los intervalos entre registros y los proyectos que se incluirán. También puede aplicarse una reasignación de corporación cuando exista una corrección institucional previamente confirmada.",
         )
         form = QGridLayout()
@@ -815,7 +1011,7 @@ class PipelineWindow(QMainWindow):
         self._enable_searchable_combo(self.override_project, "Escriba un ID o nombre de proyecto…")
         self._enable_searchable_combo(self.override_corporation, "Escriba el nombre o la sigla de la corporación…")
         self.override_apply = QPushButton("Aplicar reasignación")
-        self.override_remove = QPushButton("Quitar reasignación")
+        self.override_remove = QPushButton("Eliminar reasignación")
         for widget in (self.override_project, self.override_corporation, self.override_apply, self.override_remove):
             widget.setEnabled(False)
         override_layout.addWidget(explanation, 0, 0, 1, 4)
@@ -864,34 +1060,17 @@ class PipelineWindow(QMainWindow):
 
     def _build_gallery_card(self) -> QWidget:
         card, layout = self._card(
-            "4. Preparación de imágenes para la galería",
+            "Galería de imágenes",
             "En esta sección se preparan las fotografías de la galería. Se admiten archivos JPG, JPEG y PNG; la herramienta conserva los originales, corrige la orientación, limita las copias a 1.600 px y optimiza su peso para publicarlas en el dashboard.",
         )
-        grid = QGridLayout()
-        grid.setColumnStretch(1, 1)
-        self.gallery_source = QLineEdit(
-            str(self.root_path / "processing" / "input" / "favorites_originals")
-        )
+        self.gallery_source = QLineEdit(str(self.gallery_source_path))
+        self.gallery_source.setReadOnly(True)
         self.gallery_output = QLineEdit(
             str(self.root_path / "dashboard" / "www" / "images" / "favorites")
         )
         self.gallery_output.setReadOnly(True)
-        self.gallery_browse = QPushButton("Examinar…")
-        self.gallery_browse.clicked.connect(lambda: self._browse(self.gallery_source, True))
-        source_label = QLabel("Carpeta de fotografías originales organizadas por proyecto", objectName="fieldLabel")
-        source_label.setWordWrap(True)
-        source_label.setMaximumWidth(300)
-        output_label = QLabel("Carpeta de copias optimizadas que utiliza el dashboard", objectName="fieldLabel")
-        output_label.setWordWrap(True)
-        output_label.setMaximumWidth(300)
-        grid.addWidget(source_label, 0, 0)
-        grid.addWidget(self.gallery_source, 0, 1)
-        grid.addWidget(self.gallery_browse, 0, 2)
-        grid.addWidget(output_label, 1, 0)
-        grid.addWidget(self.gallery_output, 1, 1, 1, 2)
-        layout.addLayout(grid)
         guidance = QLabel(
-            "Organice los originales en una carpeta General para las vistas consolidadas y en una carpeta nombrada con el project_id para cada proyecto. "
+            "Organice los originales dentro de 1_input/favorites_originals: use una carpeta General para las vistas consolidadas y una carpeta nombrada con el project_id para cada proyecto. "
             "La operación nunca modifica los archivos fuente y solo reemplaza la galería publicada cuando todas las imágenes superan la validación.",
             objectName="hint",
         )
@@ -900,18 +1079,23 @@ class PipelineWindow(QMainWindow):
         controls = QHBoxLayout()
         self.gallery_button = QPushButton("Optimizar y publicar imágenes", objectName="successButton")
         self.gallery_stop_button = QPushButton("Detener optimización", objectName="dangerButton", enabled=False)
-        self.gallery_open_button = QPushButton("Abrir carpeta de originales")
-        self.gallery_summary_button = QPushButton("Ver resumen de la galería", enabled=False)
+        self.gallery_open_button = QPushButton("Abrir carpeta de imágenes originales")
+        self.gallery_summary_button = QPushButton(
+            "Ver resumen de la optimización de la galería", enabled=False
+        )
+        controls.addWidget(self.gallery_open_button)
         controls.addWidget(self.gallery_button)
         controls.addWidget(self.gallery_stop_button)
-        controls.addWidget(self.gallery_open_button)
-        controls.addWidget(self.gallery_summary_button)
         controls.addStretch(1)
         layout.addLayout(controls)
         self.gallery_progress = QProgressBar(value=0)
         self.gallery_status = QLabel("Agregue o actualice los originales antes de ejecutar esta operación.", objectName="hint")
         self.gallery_status.setWordWrap(True)
         layout.addWidget(self.gallery_progress)
+        summary_row = QHBoxLayout()
+        summary_row.addWidget(self.gallery_summary_button)
+        summary_row.addStretch(1)
+        layout.addLayout(summary_row)
         layout.addWidget(self.gallery_status)
         self.gallery_source.textChanged.connect(self._update_gallery_enabled)
         self.gallery_button.clicked.connect(self.start_gallery_optimization)
@@ -923,18 +1107,16 @@ class PipelineWindow(QMainWindow):
 
     def _build_execution_card(self) -> QWidget:
         card, layout = self._card(
-            "3. Ejecución y control de calidad",
-            "En esta sección se validan, limpian y transforman los registros para generar los archivos que consume el dashboard. Al finalizar podrá revisar los proyectos incluidos, los proyectos excluidos y el reporte detallado de calidad; la publicación anterior solo se reemplaza si la ejecución termina correctamente.",
+            "Ejecución y control de calidad",
+            "En esta sección se validan, limpian y transforman los registros y se conserva un resultado histórico autocontenido. El procesamiento no modifica la publicación activa: después de revisar la calidad, seleccione explícitamente qué resultado desea activar en el dashboard.",
         )
         buttons = QHBoxLayout()
-        self.process_button = QPushButton("Procesar y publicar datos", objectName="primaryButton")
+        self.process_button = QPushButton("Procesar y guardar resultado", objectName="primaryButton")
         self.stop_button = QPushButton("Detener procesamiento", objectName="dangerButton", enabled=False)
-        self.clear_button = QPushButton("Limpiar para nueva ejecución", enabled=False)
-        self.open_output_button = QPushButton("Abrir carpeta de datos publicados", enabled=False)
+        self.clear_button = QPushButton("Preparar una nueva ejecución", enabled=False)
+        self.open_history_button = QPushButton("Abrir carpeta de resultados", enabled=False)
         buttons.addWidget(self.process_button)
         buttons.addWidget(self.stop_button)
-        buttons.addWidget(self.clear_button)
-        buttons.addWidget(self.open_output_button)
         buttons.addStretch(1)
         layout.addLayout(buttons)
         self.progress = QProgressBar(value=0)
@@ -942,13 +1124,25 @@ class PipelineWindow(QMainWindow):
         layout.addWidget(self.progress)
         layout.addWidget(self.status)
         self.tabs = ScrollSafeTabWidget()
+        self.tabs.setObjectName("resultTabs")
+        self.tabs.tabBar().setObjectName("resultTabBar")
         self.console = QPlainTextEdit(objectName="console", readOnly=True, minimumHeight=210)
         self.tabs.addTab(self.console, "Estado del procesamiento")
+        excluded_page = QWidget()
+        excluded_layout = QVBoxLayout(excluded_page)
+        excluded_layout.setContentsMargins(0, 0, 0, 0)
+        self.excluded_projects_empty = QLabel(
+            "Ningún proyecto fue excluido. Todos los proyectos seleccionados superaron los controles del periodo, integridad y análisis.",
+            objectName="emptyState",
+            alignment=Qt.AlignmentFlag.AlignCenter,
+        )
+        self.excluded_projects_empty.setWordWrap(True)
+        self.excluded_projects_empty.setVisible(False)
         self.excluded_projects_table = QTableWidget(0, 8)
         self.excluded_projects_table.setHorizontalHeaderLabels(
             [
-                "ID", "Proyecto", "Archivos images", "Registros leídos", "Instalaciones",
-                "Eventos declarados", "Causa de exclusión", "Detalle para revisión",
+                "ID", "Proyecto", "Archivos images", "Registros leídos", "Eventos de muestreo",
+                "Temporadas", "Causa de exclusión", "Detalle para revisión",
             ]
         )
         self.excluded_projects_table.verticalHeader().setVisible(False)
@@ -958,13 +1152,16 @@ class PipelineWindow(QMainWindow):
         self.excluded_projects_table.setWordWrap(True)
         for column in (1, 6, 7):
             self.excluded_projects_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((0, 105), (2, 110), (3, 135), (4, 105), (5, 125)):
+        for column, width in ((0, 105), (2, 110), (3, 135), (5, 105)):
             self.excluded_projects_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
             self.excluded_projects_table.setColumnWidth(column, width)
-        self.tabs.addTab(self.excluded_projects_table, "Resumen de proyectos excluidos")
+        self.excluded_projects_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        excluded_layout.addWidget(self.excluded_projects_empty)
+        excluded_layout.addWidget(self.excluded_projects_table, 1)
+        self.tabs.addTab(excluded_page, "Resumen de proyectos excluidos")
         self.project_summary_table = QTableWidget(0, 7)
         self.project_summary_table.setHorizontalHeaderLabels(
-            ["ID", "Proyecto", "Corporación", "Cámaras", "Eventos publicados", "Especies", "Registros publicados"]
+            ["ID", "Proyecto", "Corporación", "Eventos de muestreo", "Temporadas", "Especies", "Registros publicados"]
         )
         self.project_summary_table.verticalHeader().setVisible(False)
         self.project_summary_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
@@ -973,6 +1170,8 @@ class PipelineWindow(QMainWindow):
         self.project_summary_table.setWordWrap(False)
         self.project_summary_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.project_summary_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.project_summary_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.project_summary_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self.tabs.addTab(self.project_summary_table, "Resumen por proyecto")
         detail_page = QWidget()
         detail_layout = QVBoxLayout(detail_page)
@@ -996,55 +1195,113 @@ class PipelineWindow(QMainWindow):
         for index in range(1, self.tabs.count()):
             self.tabs.setTabEnabled(index, False)
         layout.addWidget(self.tabs)
+        post_actions = QHBoxLayout()
+        post_actions.addWidget(self.open_history_button)
+        post_actions.addWidget(self.clear_button)
+        post_actions.addStretch(1)
+        layout.addLayout(post_actions)
         self.process_button.clicked.connect(self.start_processing)
         self.stop_button.clicked.connect(self.stop_processing)
         self.clear_button.clicked.connect(self.clear_execution)
-        self.open_output_button.clicked.connect(self.open_output)
+        self.open_history_button.clicked.connect(self.open_historical_output)
         self.open_report_button.clicked.connect(self.open_quality_report)
+        return card
+
+    def _build_history_card(self) -> QWidget:
+        card, layout = self._card(
+            "Publicación de datos",
+            "Seleccione un resultado previamente procesado para activarlo de forma segura en el dashboard. "
+            "La activación reemplaza los datos y reportes locales, pero conserva intacta la copia maestra "
+            "almacenada en 3_output.",
+        )
+        history_layout = QGridLayout()
+        history_layout.setColumnStretch(1, 1)
+        history_label = QLabel("Resultado histórico", objectName="fieldLabel")
+        self.history_combo = QComboBox()
+        self._enable_searchable_combo(
+            self.history_combo,
+            "Busque por nombre, fecha o archivo ZIP de origen…",
+        )
+        self.history_refresh_button = QPushButton("Actualizar catálogo")
+        self.history_activate_button = QPushButton(
+            "Activar datos en el dashboard", objectName="successButton"
+        )
+        self.history_open_button = QPushButton("Abrir carpeta del resultado")
+        self.history_rename_button = QPushButton("Editar nombre")
+        self.history_delete_button = QPushButton("Eliminar resultado", objectName="dangerButton")
+        self.history_open_button.setToolTip(
+            "Abre la carpeta del resultado seleccionado en el catálogo."
+        )
+        self.history_rename_button.setToolTip(
+            "Cambia únicamente el nombre visible del resultado seleccionado."
+        )
+        self.history_activate_button.setToolTip(
+            "Activa en el dashboard los datos del resultado seleccionado."
+        )
+        self.history_delete_button.setToolTip(
+            "Elimina el resultado seleccionado si no corresponde a la publicación activa."
+        )
+        self.history_activation_progress = QProgressBar(value=0)
+        self.history_status = QLabel(
+            "El catálogo se construye a partir de la carpeta 3_output de la raíz del proyecto.",
+            objectName="hint",
+        )
+        self.history_status.setWordWrap(True)
+        history_layout.addWidget(history_label, 0, 0)
+        history_layout.addWidget(self.history_combo, 0, 1)
+        history_layout.addWidget(self.history_refresh_button, 0, 2)
+        actions = QHBoxLayout()
+        actions.addWidget(self.history_open_button, 1)
+        actions.addWidget(self.history_rename_button, 1)
+        actions.addWidget(self.history_activate_button, 1)
+        actions.addWidget(self.history_delete_button, 1)
+        history_layout.addLayout(actions, 1, 0, 1, 3)
+        history_layout.addWidget(self.history_activation_progress, 2, 0, 1, 3)
+        history_layout.addWidget(self.history_status, 3, 0, 1, 3)
+        layout.addLayout(history_layout)
+        self.history_refresh_button.clicked.connect(self.refresh_history_catalog)
+        self.history_combo.currentIndexChanged.connect(self._on_history_selection_changed)
+        self.history_activate_button.clicked.connect(self.start_history_activation)
+        self.history_open_button.clicked.connect(self.open_selected_history)
+        self.history_rename_button.clicked.connect(self.rename_selected_history)
+        self.history_delete_button.clicked.connect(self.delete_selected_history)
         return card
 
     def _build_package_card(self) -> QWidget:
         card, layout = self._card(
-            "5. Preparación de la actualización para el servidor",
-            "En esta sección se valida el resultado revisado en local y se crea el paquete ZIP que se transferirá al servidor. El paquete incluye los datos y las imágenes publicables, calcula sus huellas de integridad y excluye el código, los archivos RAW y los reportes de trabajo.",
+            "Preparación del paquete de actualización",
+            "Valide el conjunto activo del dashboard local y cree el ZIP que se transferirá al servidor. "
+            "Si desea empaquetar otro conjunto, actívelo primero en Publicación y galería.",
         )
+        self.package_active_summary = QLabel(objectName="hint", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.package_active_details_button = QPushButton("Detalles de los datos", enabled=False)
+        self.package_active_details_button.clicked.connect(self._show_local_package_details)
+        active_row = QHBoxLayout()
+        active_row.addWidget(self.package_active_summary, 1)
+        active_row.addWidget(self.package_active_details_button)
+        layout.addLayout(active_row)
         grid = QGridLayout()
         grid.setColumnStretch(1, 1)
         internal_output = self.root_path / "internal_deployment" / "packages"
-        legacy_output = Path.home() / "Documents" / "Red_OTUS" / "packages"
-        stored_output = str(self.settings.value("package_output_dir", "")).strip()
-        default_output = (
-            str(internal_output)
-            if not stored_output or Path(stored_output).expanduser() == legacy_output
-            else stored_output
-        )
-        self.package_output = QLineEdit(default_output)
-        self.package_browse = QPushButton("Examinar…")
-        self.package_browse.clicked.connect(lambda: self._browse(self.package_output, True))
+        self.package_output = QLineEdit(str(internal_output))
+        self.package_output.setReadOnly(True)
         destination_label = QLabel(
-            "Carpeta interna donde se guardarán el ZIP y su SHA-256",
+            "Carpeta de salida",
             objectName="fieldLabel",
         )
         destination_label.setWordWrap(True)
         destination_label.setMaximumWidth(300)
         grid.addWidget(destination_label, 0, 0)
         grid.addWidget(self.package_output, 0, 1)
-        grid.addWidget(self.package_browse, 0, 2)
         layout.addLayout(grid)
 
         self.package_include_spatial = QCheckBox(
-            "Incluir los polígonos espaciales de dashboard/spatial"
+            "Incluir los límites geográficos de las corporaciones"
         )
         self.package_include_spatial.setToolTip(
             "Déjelo desmarcado en las actualizaciones ordinarias. Úselo únicamente cuando los límites geográficos hayan cambiado y estén validados."
         )
-        spatial_hint = QLabel(
-            "Los datos procesados y las imágenes se incluyen siempre. Los polígonos son opcionales y permanecen desmarcados por defecto.",
-            objectName="hint",
-        )
-        spatial_hint.setWordWrap(True)
         layout.addWidget(self.package_include_spatial)
-        layout.addWidget(spatial_hint)
 
         self.package_approval = QCheckBox(
             "Confirmo que los datos, las imágenes y el funcionamiento del dashboard fueron revisados en local."
@@ -1075,6 +1332,7 @@ class PipelineWindow(QMainWindow):
             "Valide el contenido cuando la publicación local esté aprobada.", objectName="hint"
         )
         self.package_status.setWordWrap(True)
+        self.package_status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.package_progress)
         layout.addWidget(self.package_status)
 
@@ -1083,15 +1341,14 @@ class PipelineWindow(QMainWindow):
         self.package_stop_button.clicked.connect(self.stop_packaging)
         self.package_open_button.clicked.connect(self.open_package_folder)
         self.package_copy_button.clicked.connect(self.copy_package_summary)
-        self.package_output.textChanged.connect(self._invalidate_package_validation)
         self.package_include_spatial.toggled.connect(self._invalidate_package_validation)
         self.package_approval.toggled.connect(self._update_package_enabled)
         return card
 
     def _build_deployment_card(self) -> QWidget:
         card, layout = self._card(
-            "6. Publicación de la actualización en el servidor",
-            "En esta sección se comprueba la conexión institucional, se transfiere el paquete aprobado y se activa la nueva versión de los datos. La aplicación verifica la identidad SSH y ejecuta el procedimiento controlado sin que el usuario escriba comandos; no modifica Nginx, HTTPS ni el puerto 443.",
+            "Publicación en el servidor institucional",
+            "Compruebe la conexión, revise el ZIP seleccionado y confirme su activación en el servidor.",
         )
         endpoint = QGroupBox("Datos de conexión suministrados por TI")
         grid = QGridLayout(endpoint)
@@ -1124,16 +1381,19 @@ class PipelineWindow(QMainWindow):
         package_box = QGroupBox("Actualización que se publicará")
         package_grid = QGridLayout(package_box)
         package_grid.setColumnStretch(1, 1)
-        self.server_package = QLineEdit(str(self.settings.value("server_last_package", "")))
-        self.server_package_browse = QPushButton("Seleccionar ZIP…")
+        self.server_package = QLineEdit()
+        self.server_package.setReadOnly(True)
         self.server_package_summary = QLabel(
-            "Genere un paquete en la sección 5 o seleccione uno existente con su archivo .sha256.",
+            "Genere el paquete vigente en esta pestaña; la herramienta lo seleccionará automáticamente junto con su archivo .sha256.",
             objectName="hint",
         )
         self.server_package_summary.setWordWrap(True)
+        self.server_package_summary.setTextFormat(Qt.TextFormat.PlainText)
         package_grid.addWidget(QLabel("Paquete ZIP", objectName="fieldLabel"), 0, 0)
         package_grid.addWidget(self.server_package, 0, 1)
-        package_grid.addWidget(self.server_package_browse, 0, 2)
+        self.server_package_details_button = QPushButton("Detalles del ZIP", enabled=False)
+        self.server_package_details_button.clicked.connect(self._show_server_package_details)
+        package_grid.addWidget(self.server_package_details_button, 0, 2)
         package_grid.addWidget(self.server_package_summary, 1, 0, 1, 3)
         layout.addWidget(package_box)
 
@@ -1146,8 +1406,8 @@ class PipelineWindow(QMainWindow):
         self.server_stop_button = QPushButton(
             "Detener operación", objectName="dangerButton", enabled=False
         )
-        self.server_rollback_button = QPushButton("Revertir a la release anterior")
-        self.server_audit_button = QPushButton("Abrir registros")
+        self.server_rollback_button = QPushButton("Revertir a la versión anterior")
+        self.server_audit_button = QPushButton("Abrir registros de operación")
         controls.addWidget(self.server_check_button, 0, 0)
         controls.addWidget(self.server_deploy_button, 0, 1)
         controls.addWidget(self.server_stop_button, 0, 2)
@@ -1160,12 +1420,18 @@ class PipelineWindow(QMainWindow):
             "Configure el perfil y compruebe la conexión antes de publicar.", objectName="hint"
         )
         self.server_status.setWordWrap(True)
+        self.server_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.server_active_details_button = QPushButton("Detalles del servidor", enabled=False)
+        self.server_active_details_button.clicked.connect(self._show_server_active_details)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.server_status, 1)
+        status_row.addWidget(self.server_active_details_button)
         self.server_log = QPlainTextEdit(readOnly=True, minimumHeight=150, objectName="console")
         self.server_log.setPlaceholderText(
             "Registro de solo lectura: aquí se mostrará el procedimiento ejecutado sin contraseñas."
         )
         layout.addWidget(self.server_progress)
-        layout.addWidget(self.server_status)
+        layout.addLayout(status_row)
         layout.addWidget(self.server_log)
 
         self.server_check_button.clicked.connect(lambda: self.start_server_operation("check"))
@@ -1173,7 +1439,6 @@ class PipelineWindow(QMainWindow):
         self.server_stop_button.clicked.connect(self.stop_server_operation)
         self.server_rollback_button.clicked.connect(lambda: self.start_server_operation("rollback"))
         self.server_audit_button.clicked.connect(self.open_audit_folder)
-        self.server_package_browse.clicked.connect(self._browse_server_package)
         self.server_package.textChanged.connect(self._refresh_server_package_summary)
         for field in (
             self.server_host,
@@ -1197,23 +1462,394 @@ class PipelineWindow(QMainWindow):
         return card
 
     def _connect_invalidation(self) -> None:
-        self.raw_path.textChanged.connect(self.invalidate_input)
         self.shape_path.textChanged.connect(self.invalidate_input)
         self.gallery_source.textChanged.connect(self.invalidate_input)
-        for field in (self.output_path, self.reports_path, self.initiative, self.dashboard_title):
+        for field in (
+            self.output_path,
+            self.reports_path,
+            self.history_path,
+            self.initiative,
+            self.dashboard_title,
+        ):
             field.textChanged.connect(self._update_process_enabled)
         self.output_path.textChanged.connect(self._invalidate_package_validation)
+        self.output_path.editingFinished.connect(self.refresh_history_catalog)
+        self.history_path.editingFinished.connect(self.refresh_history_catalog)
         self.start_date.dateChanged.connect(self._update_process_enabled)
         self.end_date.dateChanged.connect(self._update_process_enabled)
 
-    def _browse(self, field: QLineEdit, directory: bool) -> None:
-        current = field.text().strip()
-        if directory:
-            value = QFileDialog.getExistingDirectory(self, "Seleccionar carpeta", current)
+    def _selected_history_entry(self):
+        selected = self.history_combo.currentData() if hasattr(self, "history_combo") else None
+        return next(
+            (item for item in self.history_catalog.executions if str(item.path) == str(selected)),
+            None,
+        )
+
+    @Slot()
+    def refresh_history_catalog(self) -> None:
+        """Actualiza las ejecuciones disponibles y marca la publicación activa."""
+
+        selected = self.history_combo.currentData() if hasattr(self, "history_combo") else None
+        history_root = Path(self.history_path.text()).expanduser().resolve()
+        active_data = Path(self.output_path.text()).expanduser().resolve()
+        self.history_catalog = load_historical_catalog(history_root, active_data)
+        self.history_combo.blockSignals(True)
+        self.history_combo.clear()
+        selected_index = -1
+        active_index = -1
+        for index, entry in enumerate(self.history_catalog.executions):
+            date_label = entry.created_at_local[:19].replace("T", " ")
+            active_label = "[ACTIVA] " if entry.active else ""
+            label = (
+                f"{active_label}{entry.display_name} · {date_label} · "
+                f"{_compact_archive_name(entry.source_archive)}"
+            )
+            self.history_combo.addItem(label, str(entry.path))
+            if selected and str(entry.path) == str(selected):
+                selected_index = index
+            if entry.active:
+                active_index = index
+        if selected_index < 0:
+            selected_index = active_index if active_index >= 0 else (0 if self.history_catalog.executions else -1)
+        self.history_combo.setCurrentIndex(selected_index)
+        self.history_combo.blockSignals(False)
+        self._on_history_selection_changed(selected_index)
+        self._refresh_active_package_summary()
+
+    @Slot(int)
+    def _on_history_selection_changed(self, _index: int) -> None:
+        entry = self._selected_history_entry()
+        running = bool(
+            (self.worker_thread and self.worker_thread.isRunning())
+            or (self.activation_thread and self.activation_thread.isRunning())
+            or (self.gallery_worker_thread and self.gallery_worker_thread.isRunning())
+            or (self.package_worker_thread and self.package_worker_thread.isRunning())
+            or (self.deployment_worker_thread and self.deployment_worker_thread.isRunning())
+        )
+        self.history_activate_button.setEnabled(entry is not None and not entry.active and not running)
+        self.history_open_button.setEnabled(entry is not None and not running)
+        self.history_rename_button.setEnabled(entry is not None and not running)
+        self.history_delete_button.setEnabled(entry is not None and not entry.active and not running)
+        if entry is None:
+            warning = (
+                f" Se omitieron {_format_integer(len(self.history_catalog.warnings))} carpetas con errores."
+                if self.history_catalog.warnings
+                else ""
+            )
+            self.history_status.setText(
+                "No existen ejecuciones históricas disponibles. Procese un conjunto de datos para crear el primer resultado."
+                + warning
+            )
+            return
+        parameters = entry.metadata.get("parameters") or {}
+        period = f"{parameters.get('start_date', '—')} a {parameters.get('cutoff_date', '—')}"
+        state = "Activa actualmente en el dashboard." if entry.active else "Disponible para activar."
+        warnings = (
+            f" Se omitieron {_format_integer(len(self.history_catalog.warnings))} carpetas inválidas."
+            if self.history_catalog.warnings
+            else ""
+        )
+        self.history_status.setText(
+            f"{state} Periodo: {period} · Proyectos publicados: "
+            f"{_format_integer(entry.project_count)} · Tamaño: {_format_file_size(entry.size_bytes)} · "
+            f"Origen: {_compact_archive_name(entry.source_archive)}.{warnings}"
+        )
+
+    @Slot()
+    def open_selected_history(self) -> None:
+        entry = self._selected_history_entry()
+        if entry is not None and entry.path.is_dir():
+            os.startfile(entry.path)  # type: ignore[attr-defined]
+
+    @Slot()
+    def rename_selected_history(self) -> None:
+        """Edita la etiqueta visible sin cambiar la ruta física ni los datos."""
+
+        entry = self._selected_history_entry()
+        if entry is None:
+            return
+        name, accepted = QInputDialog.getText(
+            self,
+            "Editar nombre del resultado",
+            "Nuevo nombre descriptivo:",
+            QLineEdit.EchoMode.Normal,
+            entry.display_name,
+        )
+        if not accepted:
+            return
+        try:
+            rename_historical_execution(entry.path, name)
+            selected_path = str(entry.path)
+            self.refresh_history_catalog()
+            index = self.history_combo.findData(selected_path)
+            if index >= 0:
+                self.history_combo.setCurrentIndex(index)
+            self.history_status.setText(
+                f"Nombre actualizado: {name.strip()}. La carpeta física y los datos no cambiaron."
+            )
+        except Exception as exc:
+            _show_dialog(self, "Editar nombre del resultado", str(exc), QMessageBox.Icon.Critical)
+
+    @Slot()
+    def delete_selected_history(self) -> None:
+        """Elimina de forma explícita una ejecución que no está activa."""
+
+        entry = self._selected_history_entry()
+        if entry is None or entry.active:
+            return
+        response = _show_dialog(
+            self,
+            "Eliminar resultado histórico",
+            f"Se eliminarán permanentemente los datos y reportes de:\n\n{entry.display_name}\n"
+            f"Tamaño aproximado: {_format_file_size(entry.size_bytes)}\n\n"
+            "Esta acción no se puede deshacer. ¿Desea continuar?",
+            QMessageBox.Icon.Warning,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if response != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            deleted = delete_historical_execution(
+                entry.path,
+                Path(self.history_path.text()).expanduser().resolve(),
+                Path(self.output_path.text()).expanduser().resolve(),
+            )
+            self.refresh_history_catalog()
+            self.history_status.setText(
+                f"Resultado eliminado: {deleted.get('display_name', entry.display_name)}. "
+                "La publicación activa no fue modificada."
+            )
+        except Exception as exc:
+            _show_dialog(self, "Eliminar resultado histórico", str(exc), QMessageBox.Icon.Critical)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    @Slot()
+    def start_history_activation(self) -> None:
+        """Solicita confirmación y activa la ejecución seleccionada."""
+
+        entry = self._selected_history_entry()
+        another_operation = bool(
+            (self.worker_thread and self.worker_thread.isRunning())
+            or (self.gallery_worker_thread and self.gallery_worker_thread.isRunning())
+            or (self.package_worker_thread and self.package_worker_thread.isRunning())
+            or (self.deployment_worker_thread and self.deployment_worker_thread.isRunning())
+        )
+        if entry is None or entry.active or another_operation:
+            return
+        response = _show_dialog(
+            self,
+            "Activar resultado histórico",
+            f"Se reemplazarán los datos y reportes activos por:\n\n{entry.display_name}\n"
+            f"Origen: {_compact_archive_name(entry.source_archive)}\n\n"
+            "La carpeta histórica no será modificada. ¿Desea continuar?",
+            QMessageBox.Icon.Question,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if response != QMessageBox.StandardButton.Yes:
+            return
+        self.history_activation_progress.setValue(0)
+        self.history_status.setText("Preparando la activación segura…")
+        self.activation_thread = QThread(self)
+        self.activation_worker = HistoryActivationWorker(
+            entry.path,
+            Path(self.output_path.text()).expanduser().resolve(),
+            Path(self.reports_path.text()).expanduser().resolve(),
+        )
+        self.activation_worker.moveToThread(self.activation_thread)
+        self.activation_thread.started.connect(self.activation_worker.run)
+        self.activation_worker.progress.connect(self._on_history_activation_progress)
+        self.activation_worker.completed.connect(self._on_history_activated)
+        self.activation_worker.failed.connect(self._on_history_activation_failed)
+        self.activation_worker.finished.connect(self.activation_thread.quit)
+        self.activation_worker.finished.connect(self.activation_worker.deleteLater)
+        self.activation_thread.finished.connect(self.activation_thread.deleteLater)
+        self.activation_thread.finished.connect(self._on_history_activation_finished)
+        self.activation_thread.start()
+        self.source_card.setEnabled(False)
+        self.paths_card.setEnabled(False)
+        self.parameters_card.setEnabled(False)
+        self.history_combo.setEnabled(False)
+        self.history_refresh_button.setEnabled(False)
+        self.history_activate_button.setEnabled(False)
+        self.history_open_button.setEnabled(False)
+        self.history_rename_button.setEnabled(False)
+        self.history_delete_button.setEnabled(False)
+        self._update_process_enabled()
+        self._update_gallery_enabled()
+        self._update_package_enabled()
+        self._update_deployment_enabled()
+
+    @Slot(float, str)
+    def _on_history_activation_progress(self, value: float, message: str) -> None:
+        self.history_activation_progress.setValue(round(value * 100))
+        self.history_status.setText(message)
+
+    @Slot(dict)
+    def _on_history_activated(self, result: dict) -> None:
+        self.last_activation_result = result
+        self.history_activation_progress.setValue(100)
+        active_data = Path(result["active_data_path"])
+        active_reports = Path(result["active_reports_path"])
+        manifest = json.loads((active_data / "manifest.json").read_text(encoding="utf-8"))
+        project_summary_path = active_reports / "project_summary.csv"
+        excluded_summary_path = active_reports / "excluded_project_summary.csv"
+        project_summary = (
+            pd.read_csv(project_summary_path, sep=";").to_dict(orient="records")
+            if project_summary_path.is_file()
+            else []
+        )
+        excluded_summary = (
+            pd.read_csv(excluded_summary_path, sep=";").to_dict(orient="records")
+            if excluded_summary_path.is_file()
+            else []
+        )
+        self.last_result = {
+            **manifest,
+            "output_path": str(active_data),
+            "reports_path": str(active_reports),
+            "quality_report_path": str(active_reports / "quality_report.html"),
+            "quality_report_json_path": str(active_reports / "quality_report.json"),
+            "quality_detail_path": str(active_reports / "quality_issues.csv"),
+            "historical_path": result["execution_path"],
+            "project_summary": project_summary,
+            "excluded_project_summary": excluded_summary,
+        }
+        self._execution_requires_reset = True
+        self.console.clear()
+        self.excluded_projects_table.setRowCount(0)
+        self.excluded_projects_empty.setVisible(False)
+        self.excluded_projects_table.setVisible(True)
+        self.project_summary_table.setRowCount(0)
+        self.tabs.setCurrentIndex(0)
+        self._render_result(self.last_result)
+        self._set_result_tabs_enabled(True)
+        self.status.setText(f"Publicación histórica activa: {result['display_name']}.")
+        self.clear_button.setEnabled(True)
+        self.history_status.setText(
+            f"Ejecución activada correctamente: {result['display_name']}. "
+            "Los datos y reportes activos ya corresponden a esta selección."
+        )
+        self.open_history_button.setEnabled(True)
+        self.open_report_button.setEnabled(
+            (Path(self.reports_path.text()).expanduser().resolve() / "quality_report.html").is_file()
+        )
+        self._invalidate_package_validation()
+        self.package_status.setText(
+            "Cambió la publicación activa. Revise el dashboard en local y valide nuevamente el paquete."
+        )
+        self._log(f"Resultado histórico activado: {result['display_name']}")
+        self._log(f"Datos activos: {result['active_data_path']}")
+
+    @Slot(str)
+    def _on_history_activation_failed(self, detail: str) -> None:
+        last_line = next((line.strip() for line in reversed(detail.splitlines()) if line.strip()), "Error no identificado")
+        self.history_status.setText(
+            "No fue posible activar la ejecución. La publicación anterior se conservó sin cambios."
+        )
+        _show_dialog(
+            self,
+            "Activación no completada",
+            "La publicación anterior se conservó sin cambios. "
+            f"Detalle: {last_line}",
+            QMessageBox.Icon.Critical,
+        )
+
+    @Slot()
+    def _on_history_activation_finished(self) -> None:
+        self.activation_thread = None
+        self.activation_worker = None
+        self.source_card.setEnabled(not self._execution_requires_reset)
+        self.paths_card.setEnabled(not self._execution_requires_reset)
+        self.parameters_card.setEnabled(not self._execution_requires_reset)
+        self.history_combo.setEnabled(True)
+        self.history_refresh_button.setEnabled(True)
+        self.refresh_history_catalog()
+        self._update_process_enabled()
+        self._update_gallery_enabled()
+        self._update_package_enabled()
+        self._update_deployment_enabled()
+
+    @Slot()
+    def refresh_source_archives(self) -> None:
+        """Actualiza el catálogo de ZIP sin inspeccionar todavía su contenido."""
+
+        selected = self.source_archive_combo.currentData() if hasattr(self, "source_archive_combo") else None
+        self.source_archives = list_source_archives(self.source_catalog_path)
+        self.source_archive_combo.blockSignals(True)
+        self.source_archive_combo.clear()
+        selected_index = -1
+        for index, entry in enumerate(self.source_archives):
+            self.source_archive_combo.addItem(entry.path.name, str(entry.path))
+            if selected and str(entry.path) == str(selected):
+                selected_index = index
+        self.source_archive_combo.setCurrentIndex(selected_index)
+        self.source_archive_combo.blockSignals(False)
+        if selected_index >= 0:
+            self._on_source_archive_changed(selected_index)
+        elif self.source_archives:
+            self.source_status.setText(
+                f"Catálogo actualizado: {_format_integer(len(self.source_archives))} archivos ZIP disponibles. "
+                "Seleccione uno para continuar."
+            )
         else:
-            value, _ = QFileDialog.getOpenFileName(self, "Seleccionar archivo espacial", str(Path(current).parent), "Shapefile (*.shp)")
-        if value:
-            field.setText(value)
+            self.source_status.setText(
+                "No se encontraron archivos ZIP. Copie una descarga original en "
+                "la carpeta 1_input o utilice «Importar archivo ZIP…»."
+            )
+
+    @Slot()
+    def import_source_archive(self) -> None:
+        """Incorpora una descarga externa al catálogo local."""
+
+        value, _ = QFileDialog.getOpenFileName(
+            self,
+            "Importar descarga de Wildlife Insights",
+            str(self.source_catalog_path),
+            "Archivos ZIP (*.zip)",
+        )
+        if not value:
+            return
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            imported = copy_source_archive(Path(value), self.source_catalog_path)
+            self.refresh_source_archives()
+            index = self.source_archive_combo.findData(str(imported))
+            if index >= 0:
+                self.source_archive_combo.setCurrentIndex(index)
+        except Exception as exc:
+            _show_dialog(self, "Importación del ZIP", str(exc), QMessageBox.Icon.Critical)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    @Slot(int)
+    def _on_source_archive_changed(self, index: int) -> None:
+        """Invalida la preparación anterior y describe el ZIP seleccionado."""
+
+        self.prepared_source = None
+        self.raw_path.blockSignals(True)
+        self.raw_path.clear()
+        self.raw_path.blockSignals(False)
+        if self.inspection is not None:
+            self.invalidate_input()
+        data = self.source_archive_combo.itemData(index) if index >= 0 else None
+        entry = next((item for item in self.source_archives if str(item.path) == str(data)), None)
+        if entry is None:
+            self.source_status.setText("Seleccione un archivo ZIP para continuar.")
+        else:
+            modified = entry.modified_at.strftime("%d/%m/%Y %H:%M")
+            self.source_status.setText(
+                f"Seleccionado: {entry.path.name} · {_format_file_size(entry.size_bytes)} · "
+                f"modificado el {modified}. Use «Validar y preparar insumo» para continuar."
+            )
+        if hasattr(self, "validate_button"):
+            self.validate_button.setEnabled(entry is not None)
+        if hasattr(self, "validation_status"):
+            self.validation_status.setText("El archivo seleccionado aún no se ha preparado.")
+        self._update_process_enabled()
 
     @Slot()
     def invalidate_input(self) -> None:
@@ -1224,8 +1860,8 @@ class PipelineWindow(QMainWindow):
         self.selected_projects.clear()
         self.corporation_overrides.clear()
         self.project_button.setEnabled(False)
-        self.project_count.setText("Las rutas cambiaron; vuelva a validar los archivos")
-        self.validation_status.setText("Validación pendiente por cambios en las rutas")
+        self.project_count.setText("Seleccione y valide nuevamente el archivo ZIP")
+        self.validation_status.setText("El archivo seleccionado debe validarse nuevamente.")
         self._set_override_enabled(False)
         self._update_process_enabled()
 
@@ -1234,7 +1870,18 @@ class PipelineWindow(QMainWindow):
         """Revisa las rutas y carga el catálogo disponible."""
         try:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            raw = Path(self.raw_path.text()).expanduser().resolve()
+            source_text = self.source_archive_combo.currentData()
+            if not source_text:
+                raise ValueError(
+                    "Seleccione en la pestaña Procesamiento de datos el archivo ZIP que desea procesar"
+                )
+            self.prepared_source = prepare_source_archive(
+                Path(str(source_text)), self.source_initiatives_path
+            )
+            raw = self.prepared_source.extraction_path
+            self.raw_path.blockSignals(True)
+            self.raw_path.setText(str(raw))
+            self.raw_path.blockSignals(False)
             shape_text = self.shape_path.text().strip()
             shape = Path(shape_text).expanduser().resolve() if shape_text else None
             gallery_text = self.gallery_source.text().strip() if hasattr(self, "gallery_source") else ""
@@ -1249,6 +1896,16 @@ class PipelineWindow(QMainWindow):
             self.validation_status.setText(
                 f"Validación completada: {_format_integer(len(self.inspection.projects))} proyectos encontrados y "
                 f"{_format_integer(self.inspection.gallery_image_files)} imágenes disponibles para la galería."
+            )
+            self.source_status.setText(
+                f"ZIP verificado: {self.prepared_source.source_path.name} · "
+                f"SHA-256 {self.prepared_source.sha256[:16]}… · "
+                f"{_format_integer(self.prepared_source.csv_file_count)} archivos CSV conservados en "
+                f"1_input/initiatives/{self.prepared_source.extraction_path.name}."
+            )
+            self._log(
+                f"[FUENTE] {self.prepared_source.source_path.name} · "
+                f"SHA-256 {self.prepared_source.sha256}"
             )
             self._log("[VALIDACIÓN] Archivos requeridos disponibles.")
             self._log("[VALIDACIÓN] INVENTARIO DE INSUMOS")
@@ -1275,9 +1932,12 @@ class PipelineWindow(QMainWindow):
             for warning in self.inspection.warnings:
                 self._log(f"[ADVERTENCIA] {warning}")
             self._update_process_enabled()
-            self._refresh_workflow_status()
         except Exception as exc:
             self.inspection = None
+            self.prepared_source = None
+            self.raw_path.blockSignals(True)
+            self.raw_path.clear()
+            self.raw_path.blockSignals(False)
             self.validation_status.setText("La validación no fue satisfactoria")
             _show_dialog(self, "Validación de insumos", str(exc), QMessageBox.Icon.Critical)
             self._update_process_enabled()
@@ -1360,15 +2020,23 @@ class PipelineWindow(QMainWindow):
         all_projects = set(self.inspection.projects["project_id"].astype(str))
         selected = () if self.selected_projects == all_projects else tuple(sorted(self.selected_projects))
         shape_text = self.shape_path.text().strip()
+        if self.prepared_source is None:
+            raise ValueError("Valide nuevamente el archivo ZIP de entrada")
         config = PipelineConfig(
             raw_path=Path(self.raw_path.text()).expanduser().resolve(),
             output_path=Path(self.output_path.text()).expanduser().resolve(),
             reports_path=Path(self.reports_path.text()).expanduser().resolve(),
+            history_path=Path(self.history_path.text()).expanduser().resolve(),
+            execution_name=self.initiative.text().strip(),
+            publish_active=False,
             shapefile_path=Path(shape_text).expanduser().resolve() if shape_text else None,
             initiative_name=self.initiative.text().strip(), dashboard_title=self.dashboard_title.text().strip(),
             timezone=TIMEZONE, start_date=date(start.year(), start.month(), start.day()),
             cutoff_date=date(end.year(), end.month(), end.day()), independence_minutes=self._selected_intervals(),
             selected_projects=selected, corporation_overrides=tuple(sorted(self.corporation_overrides.items())),
+            source_archive_name=self.prepared_source.source_path.name,
+            source_archive_sha256=self.prepared_source.sha256,
+            source_archive_bytes=self.prepared_source.size_bytes,
         )
         config.validate()
         return config
@@ -1378,6 +2046,7 @@ class PipelineWindow(QMainWindow):
         valid_dates = self.start_date.date() <= self.end_date.date() if hasattr(self, "start_date") else False
         running = bool(
             (self.worker_thread and self.worker_thread.isRunning())
+            or (self.activation_thread and self.activation_thread.isRunning())
             or (self.gallery_worker_thread and self.gallery_worker_thread.isRunning())
             or (self.package_worker_thread and self.package_worker_thread.isRunning())
             or (self.deployment_worker_thread and self.deployment_worker_thread.isRunning())
@@ -1386,11 +2055,14 @@ class PipelineWindow(QMainWindow):
             self.inspection is not None and self.selected_projects and self._selected_intervals()
             and self.initiative.text().strip() and self.dashboard_title.text().strip()
             and self.output_path.text().strip() and self.reports_path.text().strip()
+            and self.history_path.text().strip()
             and valid_dates and not running
             and not self._execution_requires_reset
         )
         if hasattr(self, "process_button"):
             self.process_button.setEnabled(enabled)
+        if hasattr(self, "history_combo"):
+            self._on_history_selection_changed(self.history_combo.currentIndex())
         if hasattr(self, "interval_note"):
             labels = [label for label, minutes, _ in INTERVALS if minutes in self._selected_intervals()]
             self.interval_note.setText("Se generarán: " + ", ".join(labels) if labels else "Debe seleccionar al menos una opción.")
@@ -1399,6 +2071,7 @@ class PipelineWindow(QMainWindow):
     def _update_gallery_enabled(self) -> None:
         running = bool(
             (self.worker_thread and self.worker_thread.isRunning())
+            or (self.activation_thread and self.activation_thread.isRunning())
             or (self.gallery_worker_thread and self.gallery_worker_thread.isRunning())
             or (self.package_worker_thread and self.package_worker_thread.isRunning())
             or (self.deployment_worker_thread and self.deployment_worker_thread.isRunning())
@@ -1431,7 +2104,6 @@ class PipelineWindow(QMainWindow):
         self.gallery_status.setText("Revisando y optimizando las fotografías…")
         self.gallery_button.setEnabled(False)
         self.gallery_stop_button.setEnabled(True)
-        self.gallery_browse.setEnabled(False)
         self.gallery_source.setEnabled(False)
         self.gallery_worker_thread = QThread(self)
         self.gallery_worker = GalleryWorker(config)
@@ -1477,7 +2149,6 @@ class PipelineWindow(QMainWindow):
             self.package_status.setText(
                 "Imágenes publicadas correctamente. Revise el dashboard en local y luego valide el paquete."
             )
-            self._refresh_workflow_status()
         else:
             self.gallery_status.setText(
                 f"No se publicó la nueva galería: {summary['failed']} archivo(s) requieren revisión. "
@@ -1486,7 +2157,33 @@ class PipelineWindow(QMainWindow):
             self.package_status.setText(
                 "La galería nueva no fue publicada. Revise los archivos con error antes de validar el paquete."
             )
-        GallerySummaryDialog(result, projects, self).exec()
+        GallerySummaryDialog(result, projects, self, self._known_project_names()).exec()
+
+    def _known_project_names(self) -> dict[str, str]:
+        """Reúne nombres de proyectos que existen en los insumos aunque no estén publicados."""
+        names: dict[str, str] = {}
+        if self.inspection is not None and "project_name" in self.inspection.projects:
+            for project_id, name in zip(
+                self.inspection.projects["project_id"], self.inspection.projects["project_name"]
+            ):
+                if pd.notna(name) and str(name).strip():
+                    names[str(project_id).strip()] = str(name).strip()
+        excluded = (self.last_result or {}).get("excluded_project_summary") or []
+        if not excluded:
+            summary_path = (
+                Path(self.reports_path.text()).expanduser().resolve() / "excluded_project_summary.csv"
+            )
+            if summary_path.is_file():
+                try:
+                    excluded = pd.read_csv(summary_path, sep=";", dtype={"project_id": "string"}).to_dict(orient="records")
+                except (OSError, ValueError):
+                    excluded = []
+        for item in excluded:
+            project_id = str(item.get("project_id", "")).strip()
+            name = str(item.get("proyecto", "")).strip()
+            if project_id and name and name.casefold() not in {"nan", "sin nombre"}:
+                names.setdefault(project_id, name)
+        return names
 
     def _gallery_project_catalog(self) -> list[dict]:
         """Obtiene los proyectos realmente disponibles en la publicación del dashboard."""
@@ -1528,7 +2225,7 @@ class PipelineWindow(QMainWindow):
         if self.last_gallery_result is None:
             return
         projects = self._gallery_project_catalog()
-        GallerySummaryDialog(self.last_gallery_result, projects, self).exec()
+        GallerySummaryDialog(self.last_gallery_result, projects, self, self._known_project_names()).exec()
 
     @Slot()
     def stop_gallery_optimization(self) -> None:
@@ -1568,7 +2265,6 @@ class PipelineWindow(QMainWindow):
         self.gallery_worker_thread = None
         self.gallery_worker = None
         self.gallery_stop_button.setEnabled(False)
-        self.gallery_browse.setEnabled(True)
         self.gallery_source.setEnabled(True)
         self._update_gallery_enabled()
         self._update_process_enabled()
@@ -1582,13 +2278,69 @@ class PipelineWindow(QMainWindow):
         path.mkdir(parents=True, exist_ok=True)
         os.startfile(path)  # type: ignore[attr-defined]
 
+    def _active_package_source(self) -> tuple[str, dict]:
+        """Vincula la etiqueta del histórico al manifiesto que usa el dashboard local."""
+
+        manifest_path = Path(self.output_path.text()).expanduser().resolve() / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return "", {}
+        if not isinstance(manifest, dict) or manifest.get("status") != "approved" or not manifest.get("run_id"):
+            return "", {}
+        active_entry = next(
+            (entry for entry in self.history_catalog.executions if entry.execution_id == manifest["run_id"]),
+            None,
+        )
+        name = str(
+            (active_entry.display_name if active_entry else "")
+            or manifest.get("execution_name")
+            or manifest.get("initiative_name")
+            or manifest.get("dashboard_title")
+            or "Red OTUS"
+        ).strip()
+        return name, manifest
+
+    def _refresh_active_package_summary(self) -> None:
+        name, manifest = self._active_package_source()
+        self.package_active_summary.setText(
+            f"Activo en local: {_publication_identity(name, publication_data_context(manifest))}"
+            if manifest else "No se encontró una publicación local aprobada."
+        )
+        self.package_active_details_button.setEnabled(bool(manifest))
+        if self.package_validation and (
+            self.package_validation["run_id"] != manifest.get("run_id")
+            or self.package_validation["publication_name"] != name
+        ):
+            self._invalidate_package_validation()
+
+    @Slot()
+    def _show_local_package_details(self) -> None:
+        name, manifest = self._active_package_source()
+        if not manifest:
+            self._refresh_active_package_summary()
+            return
+        _show_deployment_dialog(
+            self,
+            "Datos activos en el dashboard local",
+            f"{_publication_details(name, publication_data_context(manifest))}\n\n"
+            "El tamaño de los Parquet corresponde a los archivos de datos procesados. "
+            "El ZIP también incluye la galería publicada y los archivos de control. "
+            "Puede incluir los límites geográficos si marca esa opción.",
+        )
+
     def _package_config(self) -> UpdatePackageConfig:
         spatial = self.root_path / "dashboard" / "spatial"
+        name, manifest = self._active_package_source()
+        if not manifest:
+            raise ValueError("Active un conjunto de datos aprobado en Publicación y galería")
         return UpdatePackageConfig(
             data_root=Path(self.output_path.text()).expanduser().resolve(),
             favorites_root=Path(self.gallery_output.text()).expanduser().resolve(),
             output_dir=Path(self.package_output.text()).expanduser().resolve(),
             spatial_root=spatial.resolve() if self.package_include_spatial.isChecked() else None,
+            publication_name=name,
+            expected_run_id=manifest["run_id"],
         )
 
     @Slot()
@@ -1608,17 +2360,17 @@ class PipelineWindow(QMainWindow):
         """Comprueba los manifiestos y presenta el contenido que será empaquetado."""
         try:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            summary = inspect_update_sources(self._package_config())
+            self.refresh_history_catalog()
+            config = self._package_config()
+            summary = {**inspect_update_sources(config), "publication_name": config.publication_name}
             self.package_validation = summary
             spatial = (
-                f" y {summary['spatial_count']} archivo(s) espaciales"
+                "incluye límites geográficos"
                 if summary["include_spatial"]
-                else "; sin polígonos espaciales"
+                else "conserva los límites vigentes"
             )
             self.package_status.setText(
-                f"Contenido válido: {summary['dataset_count']} datasets, "
-                f"{summary['favorite_count']} imágenes{spatial}. "
-                f"Fecha de corte: {summary['cutoff_date'] or 'no informada'}."
+                f"Contenido validado · {_format_integer(summary['favorite_count'])} fotografías · {spatial}."
             )
         except Exception as exc:
             self.package_validation = None
@@ -1634,6 +2386,7 @@ class PipelineWindow(QMainWindow):
             return
         running = bool(
             (self.worker_thread and self.worker_thread.isRunning())
+            or (self.activation_thread and self.activation_thread.isRunning())
             or (self.gallery_worker_thread and self.gallery_worker_thread.isRunning())
             or (self.package_worker_thread and self.package_worker_thread.isRunning())
             or (self.deployment_worker_thread and self.deployment_worker_thread.isRunning())
@@ -1646,8 +2399,6 @@ class PipelineWindow(QMainWindow):
             and has_destination
             and not running
         )
-        self.package_browse.setEnabled(not running)
-        self.package_output.setEnabled(not running)
         self.package_include_spatial.setEnabled(not running)
         self.package_approval.setEnabled(not running)
 
@@ -1662,14 +2413,24 @@ class PipelineWindow(QMainWindow):
                 QMessageBox.Icon.Warning,
             )
             return
-        config = self._package_config()
+        try:
+            config = self._package_config()
+            if (
+                config.expected_run_id != self.package_validation["run_id"]
+                or config.publication_name != self.package_validation["publication_name"]
+            ):
+                raise ValueError("Cambió la publicación activa. Valide nuevamente el contenido.")
+        except ValueError as exc:
+            self._refresh_active_package_summary()
+            self._invalidate_package_validation()
+            _show_deployment_dialog(self, "Preparación del paquete", str(exc))
+            return
         self.last_package = None
         self.package_progress.setValue(0)
         self.package_status.setText("Preparando el paquete de actualización…")
         self.package_open_button.setEnabled(False)
         self.package_copy_button.setEnabled(False)
         self.package_stop_button.setEnabled(True)
-        self.settings.setValue("package_output_dir", str(config.output_dir))
         self.package_worker_thread = QThread(self)
         self.package_worker = PackageWorker(config)
         self.package_worker.moveToThread(self.package_worker_thread)
@@ -1696,24 +2457,18 @@ class PipelineWindow(QMainWindow):
     @Slot(dict)
     def _on_package_completed(self, result: dict) -> None:
         self.last_package = result
-        self.server_package.setText(str(result["package_path"]))
-        self._refresh_server_package_summary()
+        package_path = str(result["package_path"])
+        if self.server_package.text() == package_path:
+            self._refresh_server_package_summary()
+        else:
+            self.server_package.setText(package_path)
         self.package_progress.setValue(100)
         self.package_status.setText(
-            f"Paquete creado: {Path(result['package_path']).name} · "
-            f"{_format_file_size(result['size_bytes'])} · SHA-256 {result['sha256'][:12]}…"
+            f"ZIP listo para transferir · Tamaño total: {_format_file_size(result['size_bytes'])} · SHA-256 generado."
         )
         self.package_open_button.setEnabled(True)
         self.package_copy_button.setEnabled(True)
         self._update_deployment_enabled()
-        self._refresh_workflow_status()
-        _show_dialog(
-            self,
-            "Paquete listo para el servidor",
-            "La actualización y el archivo SHA-256 se crearon correctamente.\n\n"
-            "Conserve ambos archivos juntos durante la transferencia.",
-            QMessageBox.Icon.Information,
-        )
 
     @Slot()
     def stop_packaging(self) -> None:
@@ -1772,12 +2527,12 @@ class PipelineWindow(QMainWindow):
             return
         result = self.last_package
         summary = (
-            f"Release: {result['release_id']}\n"
-            f"Fecha de corte: {result['cutoff_date']}\n"
-            f"Datasets: {result['dataset_count']}\n"
-            f"Imágenes: {result['favorite_count']}\n"
-            f"Incluye spatial: {'Sí' if result['include_spatial'] else 'No'}\n"
-            f"Paquete: {result['package_path']}\n"
+            f"{_publication_details(result['publication_name'], result['data_context'])}\n"
+            f"Paquete creado: {_format_server_datetime(result['created_at_utc'])}\n"
+            f"Fotografías de galería: {result['favorite_count']}\n"
+            f"Incluye límites geográficos: {'Sí' if result['include_spatial'] else 'No'}\n"
+            f"ZIP: {result['package_path']}\n"
+            f"Archivo de verificación: {result['checksum_path']}\n"
             f"SHA-256: {result['sha256']}"
         )
         QApplication.clipboard().setText(summary)
@@ -1833,38 +2588,81 @@ class PipelineWindow(QMainWindow):
         authentication.validate()
         return authentication
 
-    @Slot()
-    def _browse_server_package(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Seleccione el paquete de actualización",
-            self.server_package.text().strip() or self.package_output.text().strip(),
-            "Paquete Red OTUS (*.zip)",
-        )
-        if path:
-            self.server_package.setText(path)
-            self._refresh_server_package_summary()
+    def _latest_managed_package(self) -> Path | None:
+        """Localiza el paquete vigente en la carpeta institucional fija."""
+
+        package_dir = self.root_path / "internal_deployment" / "packages"
+        if not package_dir.is_dir():
+            return None
+        candidates = [
+            path
+            for path in package_dir.glob("red-otus-update-*.zip")
+            if path.is_file() and path.with_suffix(path.suffix + ".sha256").is_file()
+        ]
+        return max(candidates, key=lambda path: path.stat().st_mtime, default=None)
 
     @Slot()
     def _refresh_server_package_summary(self) -> None:
         if not hasattr(self, "server_package_summary"):
             return
+        self.server_package_info = None
+        self.server_package_details_button.setEnabled(False)
         text = self.server_package.text().strip()
+        if not text or not Path(text).expanduser().is_file():
+            available = self._latest_managed_package()
+            self.server_package.blockSignals(True)
+            self.server_package.setText(str(available) if available else "")
+            self.server_package.blockSignals(False)
+            text = self.server_package.text().strip()
         if not text:
             self.server_package_summary.setText(
-                "Genere un paquete en la sección 5 o seleccione uno existente con su archivo .sha256."
+                "Genere el paquete vigente en esta pestaña; se seleccionará automáticamente para el despliegue."
             )
             return
         try:
             info = inspect_update_package(Path(text))
-            spatial = "sí" if "spatial" in info.components else "no"
-            self.server_package_summary.setText(
-                f"Release {info.release_id} · corte {info.cutoff_date or 'no informado'} · "
-                f"{info.dataset_count} datasets · {info.favorite_count} imágenes · "
-                f"spatial: {spatial} · {_format_file_size(info.size_bytes)}."
+            _, manifest = self._active_package_source()
+            different_run = bool(
+                manifest and info.source_run_id and manifest["run_id"] != info.source_run_id
             )
+            self.server_package_summary.setText(
+                f"{_publication_identity(info.publication_name, info.data_context, info.cutoff_date)}"
+                f" · ZIP completo: {_format_file_size(info.size_bytes)}"
+                + ("\nEl ZIP corresponde a otro conjunto. Para enviar el activo en local, cree un ZIP nuevo."
+                   if different_run else "")
+            )
+            self.server_package_info = info
+            self.server_package_details_button.setEnabled(True)
         except Exception as exc:
             self.server_package_summary.setText(f"Paquete pendiente de validación: {exc}")
+
+    @Slot()
+    def _show_server_package_details(self) -> None:
+        info = self.server_package_info
+        if info is None:
+            return
+        components = info.compressed_component_bytes
+        sizes = [
+            f"Datos y su manifiesto: {_format_file_size(components.get('data', 0))}",
+            f"Galería y su manifiesto: {_format_file_size(components.get('favorites', 0))}",
+        ]
+        if "spatial" in info.components:
+            sizes.append(f"Límites geográficos: {_format_file_size(components.get('spatial', 0))}")
+        listed_bytes = sum(components.get(key, 0) for key in ("data", "favorites", "spatial"))
+        sizes.append(f"Otros archivos y estructura del ZIP: {_format_file_size(info.size_bytes - listed_bytes)}")
+        sizes.append(f"Total del ZIP: {_format_file_size(info.size_bytes)}")
+        size_details = "\n".join(sizes)
+        spatial = "Incluye límites geográficos." if "spatial" in info.components else "Conserva los límites vigentes en el servidor."
+        _show_deployment_dialog(
+            self,
+            "Detalles del ZIP seleccionado",
+            f"{_publication_details(info.publication_name, info.data_context, info.cutoff_date)}\n"
+            f"Empaquetado: {_format_server_datetime(info.created_at_utc)}\n"
+            f"Fotografías de galería: {_format_integer(info.favorite_count)}. {spatial}\n\n"
+            f"TAMAÑOS DENTRO DEL ZIP (COMPRIMIDOS)\n{size_details}\n\n"
+            f"ZIP: {info.package_path.name}\n"
+            f"Archivo de verificación: {info.checksum_path.name}",
+        )
 
     @Slot()
     def _invalidate_server_check(self) -> None:
@@ -1881,6 +2679,7 @@ class PipelineWindow(QMainWindow):
             return
         running = bool(
             (self.worker_thread and self.worker_thread.isRunning())
+            or (self.activation_thread and self.activation_thread.isRunning())
             or (self.gallery_worker_thread and self.gallery_worker_thread.isRunning())
             or (self.package_worker_thread and self.package_worker_thread.isRunning())
             or (self.deployment_worker_thread and self.deployment_worker_thread.isRunning())
@@ -1891,7 +2690,10 @@ class PipelineWindow(QMainWindow):
             and self.server_user.text().strip()
         )
         auth_ready = bool(self.server_password.text())
-        package_ready = bool(self.server_package.text().strip())
+        package_text = self.server_package.text().strip()
+        package_ready = bool(
+            package_text and Path(package_text).expanduser().is_file()
+        )
         self.server_check_button.setEnabled(
             endpoint_ready and auth_ready and not running
         )
@@ -1899,16 +2701,18 @@ class PipelineWindow(QMainWindow):
             self.server_connection_verified and package_ready and not running
         )
         self.server_rollback_button.setEnabled(self.server_connection_verified and not running)
+        self.server_active_details_button.setEnabled(
+            self.server_connection_verified and bool(self.last_server_result) and not running
+        )
         self.server_stop_button.setEnabled(
             bool(self.deployment_worker_thread and self.deployment_worker_thread.isRunning())
+            and not getattr(self, "server_activation_started", False)
         )
         for widget in (
             self.server_host,
             self.server_port,
             self.server_user,
             self.server_password,
-            self.server_package,
-            self.server_package_browse,
         ):
             widget.setEnabled(not running)
 
@@ -1916,8 +2720,6 @@ class PipelineWindow(QMainWindow):
         self.settings.setValue("server_host", profile.host)
         self.settings.setValue("server_port", str(profile.port))
         self.settings.setValue("server_user", profile.username)
-        if self.server_package.text().strip():
-            self.settings.setValue("server_last_package", self.server_package.text().strip())
 
     @Slot(str)
     def start_server_operation(self, action: str) -> None:
@@ -1936,62 +2738,64 @@ class PipelineWindow(QMainWindow):
                     raise ValueError("Compruebe nuevamente la conexión antes de publicar")
                 package_path = Path(self.server_package.text().strip()).expanduser().resolve()
                 info = inspect_update_package(package_path)
-                current_release = (
-                    (self.last_server_result or {}).get("active_release")
-                    or (self.last_server_result or {}).get("release_id")
-                    or "no identificada"
-                )
+                current = self.last_server_result or {}
+                current_release = current.get("active_release") or current.get("release_id")
+                metadata = current.get("release_metadata") or {}
                 current_activated_at = (
-                    (self.last_server_result or {}).get("active_release_activated_at")
-                    or (self.last_server_result or {}).get("release_activated_at")
+                    current.get("active_release_activated_at") or current.get("release_activated_at")
                 )
-                confirmation = _show_dialog(
+                comparison = (
+                    "El identificador coincide con el de la versión activa. El servidor comprobará "
+                    "que se trate del mismo paquete y verificará la respuesta del dashboard."
+                    if current_release == info.release_id
+                    else "Si se confirma la activación, la versión actual quedará disponible para reactivarla."
+                )
+                if info.source_run_id and info.source_run_id == metadata.get("source_run_id"):
+                    comparison += "\nAmbos paquetes se basan en el mismo resultado de procesamiento de datos."
+                if info.source_run_id and metadata.get("source_run_id") and info.source_run_id != metadata["source_run_id"]:
+                    comparison += "\nEl ZIP contiene un resultado de procesamiento distinto del activo en el servidor."
+                _, local_manifest = self._active_package_source()
+                if local_manifest and info.source_run_id and info.source_run_id != local_manifest["run_id"]:
+                    comparison += "\nEl ZIP también es distinto del conjunto activo en el dashboard local."
+                current_details = _publication_details(
+                    metadata.get("publication_name", ""), metadata.get("data_context") or {}, metadata.get("cutoff_date")
+                )
+                if not _show_deployment_dialog(
                     self,
                     "Confirmar actualización",
-                    f"Release activa: {current_release}\n"
-                    f"Activada: {_format_server_datetime(current_activated_at)}\n\n"
-                    f"Nueva release: {info.release_id}\n"
-                    f"Corte de datos: {info.cutoff_date or 'no informado'}\n"
-                    f"Contenido: {info.dataset_count} datasets y {info.favorite_count} imágenes.\n\n"
-                    "La versión actual se conservará para una posible reversión. ¿Desea continuar?",
-                    QMessageBox.Icon.Question,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                if confirmation != QMessageBox.StandardButton.Yes:
+                    "DATOS ACTIVOS EN EL SERVIDOR\n"
+                    f"{current_details}\n"
+                    f"Activados: {_format_server_datetime(current_activated_at)}\n\n"
+                    "PAQUETE SELECCIONADO\n"
+                    f"{_publication_details(info.publication_name, info.data_context, info.cutoff_date)}\n"
+                    f"Paquete creado: {_format_server_datetime(info.created_at_utc)}\n"
+                    f"Fotografías de galería: {info.favorite_count}\n"
+                    f"ZIP: {info.package_path.name}\n\n"
+                    f"{comparison}",
+                    confirm=True,
+                ):
                     return
             elif action == "rollback":
                 if not self.server_connection_verified:
                     raise ValueError("Compruebe nuevamente la conexión antes de revertir")
-                current_release = (
-                    (self.last_server_result or {}).get("active_release")
-                    or (self.last_server_result or {}).get("release_id")
-                    or "no identificada"
-                )
-                current_activated_at = (
-                    (self.last_server_result or {}).get("active_release_activated_at")
-                    or (self.last_server_result or {}).get("release_activated_at")
-                )
-                confirmation = _show_dialog(
+                confirmation = _show_deployment_dialog(
                     self,
                     "Confirmar reversión",
-                    f"Release activa: {current_release}\n"
-                    f"Activada: {_format_server_datetime(current_activated_at)}\n\n"
-                    "Se restaurará la release anterior y se reiniciará el servicio. "
-                    "Utilice esta opción únicamente cuando deba retirar la versión activa.\n\n"
-                    "¿Desea continuar?",
-                    QMessageBox.Icon.Warning,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
+                    f"{self._server_active_details(self.last_server_result or {})}\n\n"
+                    "El servidor restaurará su versión anterior y reiniciará el dashboard. "
+                    "La operación usa los archivos que ya están instalados en el servidor.",
+                    confirm=True,
                 )
-                if confirmation != QMessageBox.StandardButton.Yes:
+                if not confirmation:
                     return
             self._save_server_profile(profile)
         except Exception as exc:
-            _show_dialog(self, "Publicación en servidor", str(exc), QMessageBox.Icon.Warning)
+            _show_deployment_dialog(self, "Publicación en servidor", str(exc))
             return
 
         self.server_current_action = action
+        self.server_activation_started = False
+        self.server_progress.setRange(0, 100)
         self.server_progress.setValue(0)
         self.server_log.clear()
         labels = {
@@ -2028,7 +2832,13 @@ class PipelineWindow(QMainWindow):
 
     @Slot(int, int, str)
     def _on_server_progress(self, current: int, total: int, message: str) -> None:
-        self.server_progress.setValue(round(current / total * 100) if total else 0)
+        if total:
+            self.server_progress.setRange(0, 100)
+            self.server_progress.setValue(round(current / total * 100))
+        else:
+            self.server_activation_started = True
+            self.server_stop_button.setEnabled(False)
+            self.server_progress.setRange(0, 0)
         self.server_status.setText(message)
 
     @Slot(dict)
@@ -2038,39 +2848,51 @@ class PipelineWindow(QMainWindow):
         if action == "fingerprint":
             self.pending_server_fingerprint = str(result["fingerprint"])
             self.server_status.setText("Identidad SSH recibida. Preparando confirmación…")
-        elif action == "check":
-            self.server_connection_verified = True
-            self.server_progress.setValue(100)
-            self.server_status.setText(
-                f"Conexión verificada. Release activa: {result.get('release_id') or 'no identificada'}; "
-                f"activada: {_format_server_datetime(result.get('release_activated_at'))}; "
-                f"Docker: {result.get('docker_status', 'desconocido')}; "
-                f"espacio disponible: {_format_file_size(int(result.get('disk_available_bytes', 0)))}; "
-                f"actualizador: {result.get('updater_meta', 'no identificado')}."
-            )
-        elif action == "deploy":
-            self.server_progress.setValue(100)
-            self.server_status.setText(
-                f"Actualización completada. Anterior: {result['previous_release']} "
-                f"({_format_server_datetime(result.get('previous_release_activated_at'))}). "
-                f"Activa: {result['active_release']} "
-                f"({_format_server_datetime(result.get('active_release_activated_at'))}); "
-                f"HTTP {result['http_status']}. Registro: {result['audit_path']}"
-            )
-        elif action == "rollback":
-            self.server_progress.setValue(100)
-            self.server_status.setText(
-                f"Reversión completada. Retirada: {result['previous_release']} "
-                f"({_format_server_datetime(result.get('previous_release_activated_at'))}). "
-                f"Activa: {result['active_release']} "
-                f"({_format_server_datetime(result.get('active_release_activated_at'))}); "
-                f"HTTP {result['http_status']}. Registro: {result['audit_path']}"
-            )
-        self._refresh_workflow_status()
+            return
+        if action == "check":
+            status = "Conexión verificada."
+        else:
+            if action == "rollback":
+                message = "Reversión completada"
+            else:
+                message = {
+                    "already_active": "El ZIP ya estaba activo",
+                    "reactivated": "Reactivación completada",
+                }.get(result.get("outcome"), "Actualización completada")
+            status = f"{message} · HTTP {result['http_status']}."
+        self.server_connection_verified = True
+        self.server_progress.setRange(0, 100)
+        self.server_progress.setValue(100)
+        metadata = result.get("release_metadata") or {}
+        identity = _publication_identity(
+            metadata.get("publication_name", ""), metadata.get("data_context") or {}, metadata.get("cutoff_date")
+        )
+        self.server_status.setText(f"{status} Activo en el servidor: {identity}.")
+        self._update_deployment_enabled()
 
     @Slot()
+    def _show_server_active_details(self) -> None:
+        if self.server_connection_verified and self.last_server_result:
+            result = self.last_server_result
+            details = self._server_active_details(result)
+            disk = result.get("disk_available_bytes")
+            if isinstance(disk, int):
+                details += f"\nEspacio disponible: {_format_file_size(disk)}"
+            _show_deployment_dialog(self, "Datos activos en el servidor", details)
+
+    @staticmethod
+    def _server_active_details(result: dict) -> str:
+        metadata = result.get("release_metadata") or {}
+        name = metadata.get("publication_name") or result.get("active_release") or result.get("release_id")
+        activated_at = result.get("active_release_activated_at") or result.get("release_activated_at")
+        return (
+            "DATOS ACTIVOS EN EL SERVIDOR\n"
+            f"{_publication_details(name, metadata.get('data_context') or {}, metadata.get('cutoff_date'))}\n"
+            f"Activados: {_format_server_datetime(activated_at)}"
+        )
+    @Slot()
     def stop_server_operation(self) -> None:
-        if self.deployment_worker is not None:
+        if self.deployment_worker is not None and not self.server_activation_started:
             self.deployment_worker.cancel()
             self.server_stop_button.setEnabled(False)
             self.server_status.setText("Deteniendo de forma segura…")
@@ -2078,6 +2900,9 @@ class PipelineWindow(QMainWindow):
     @Slot()
     def _on_server_cancelled(self) -> None:
         self.pending_server_fingerprint = None
+        self.server_connection_verified = False
+        self.server_progress.setRange(0, 100)
+        self.server_progress.setValue(0)
         self.server_status.setText(
             "Seguimiento detenido. Si la activación remota ya había comenzado, "
             "compruebe nuevamente la conexión para confirmar la release activa."
@@ -2090,16 +2915,16 @@ class PipelineWindow(QMainWindow):
             (line.strip() for line in reversed(detail.splitlines()) if line.strip()),
             "Error no identificado",
         )
-        if getattr(self, "server_current_action", "") == "check":
-            self.server_connection_verified = False
+        self.server_connection_verified = False
+        self.server_progress.setRange(0, 100)
+        self.server_progress.setValue(0)
         self.server_status.setText(f"La operación no se completó: {last_line}")
-        _show_dialog(
+        _show_deployment_dialog(
             self,
             "Operación en servidor no completada",
-            "No se confirmó una publicación satisfactoria. "
-            "Revise el detalle técnico y el registro de auditoría antes de reintentar.\n\n"
+            "Compruebe nuevamente la conexión para verificar qué versión quedó activa. "
+            "El registro de operación conserva el detalle técnico.\n\n"
             f"Detalle: {last_line}",
-            QMessageBox.Icon.Critical,
         )
 
     @Slot()
@@ -2147,29 +2972,34 @@ class PipelineWindow(QMainWindow):
         except Exception as exc:
             _show_dialog(self, "Configuración", str(exc), QMessageBox.Icon.Critical)
             return
-        self._invalidate_package_validation()
-        self.package_status.setText(
-            "Los datos están cambiando. Valide nuevamente el contenido cuando finalice."
-        )
+        if config.publish_active:
+            self._invalidate_package_validation()
+            self.package_status.setText(
+                "Los datos activos están cambiando. Valide nuevamente el contenido cuando finalice."
+            )
         self.last_result = None
         self._execution_requires_reset = True
         self._logged_stages.clear()
         self.console.clear()
         self.excluded_projects_table.setRowCount(0)
+        self.excluded_projects_empty.setVisible(False)
+        self.excluded_projects_table.setVisible(True)
         self.project_summary_table.setRowCount(0)
         self.tabs.setCurrentIndex(0)
         self._set_result_tabs_enabled(False)
         self.progress.setValue(0)
-        self.open_output_button.setEnabled(False)
+        self.open_history_button.setEnabled(False)
         self.open_report_button.setEnabled(False)
         self.clear_button.setEnabled(False)
         self.stop_button.setEnabled(True)
+        self.source_card.setEnabled(False)
         self.paths_card.setEnabled(False)
         self.parameters_card.setEnabled(False)
         self.gallery_card.setEnabled(False)
         self.status.setText("Iniciando procesamiento…")
         self._log("RED OTUS · PROCESAMIENTO 2026")
         self._log(f"Periodo solicitado: {config.start_date.isoformat()} a {config.cutoff_date.isoformat()}")
+        self._log(f"Iniciativa y nombre del resultado: {config.execution_name}")
         self._log(f"Proyectos: {len(self.selected_projects):,}")
         self._log("Intervalos: " + ", ".join("sin filtro" if value == 0 else f"{value} min" for value in config.independence_minutes))
         if config.corporation_overrides:
@@ -2211,15 +3041,18 @@ class PipelineWindow(QMainWindow):
         self._logged_stages.clear()
         self.console.clear()
         self.excluded_projects_table.setRowCount(0)
+        self.excluded_projects_empty.setVisible(False)
+        self.excluded_projects_table.setVisible(True)
         self.project_summary_table.setRowCount(0)
         self.tabs.setCurrentIndex(0)
         self._set_result_tabs_enabled(False)
         self.progress.setValue(0)
         self.status.setText("Revise los parámetros y ejecute un nuevo procesamiento.")
-        self.open_output_button.setEnabled(False)
+        self.open_history_button.setEnabled(False)
         self.open_report_button.setEnabled(False)
         self.stop_button.setEnabled(False)
         self.clear_button.setEnabled(False)
+        self.source_card.setEnabled(True)
         self.paths_card.setEnabled(True)
         self.parameters_card.setEnabled(True)
         self.gallery_card.setEnabled(True)
@@ -2235,7 +3068,7 @@ class PipelineWindow(QMainWindow):
             "bronze": "Lectura y consolidación de los archivos de entrada.",
             "silver": "Validación, limpieza y normalización de los datos.",
             "gold": "Cálculo de los productos requeridos por el dashboard.",
-            "publish": "Validación y publicación segura de los resultados.",
+            "publish": "Validación y conservación segura del resultado histórico.",
             "done": "Ejecución completada correctamente.",
         }
         if stage not in self._logged_stages:
@@ -2249,22 +3082,26 @@ class PipelineWindow(QMainWindow):
         outcome = result.get("project_outcome", {})
         self.status.setText(
             "Procesamiento finalizado: "
-            f"{_format_integer(outcome.get('published', 0))} proyectos disponibles en el dashboard y "
-            f"{_format_integer(outcome.get('excluded', 0))} excluidos."
+            f"{_format_integer(outcome.get('published', 0))} proyectos disponibles en el resultado y "
+            f"{_format_integer(outcome.get('excluded', 0))} excluidos. Pendiente de activación."
         )
-        self.open_output_button.setEnabled(True)
+        historical_path = result.get("historical_path")
+        self.open_history_button.setEnabled(bool(historical_path and Path(historical_path).is_dir()))
         self.open_report_button.setEnabled(Path(result["quality_report_path"]).is_file())
         self._render_result(result)
         self._set_result_tabs_enabled(True)
-        self.package_status.setText(
-            "Datos publicados correctamente. Revise el dashboard en local y luego valide el paquete."
-        )
-        self._refresh_workflow_status()
+        self.refresh_history_catalog()
+        if historical_path:
+            historical_index = self.history_combo.findData(str(Path(historical_path)))
+            if historical_index >= 0:
+                self.history_combo.setCurrentIndex(historical_index)
 
     @Slot()
     def _on_cancelled(self) -> None:
         self.status.setText("Procesamiento detenido. La publicación anterior se conservó sin cambios.")
-        self._log("Procesamiento detenido de forma segura. Use 'Limpiar para nueva ejecución' para continuar.")
+        self._log(
+            "Procesamiento detenido de forma segura. Use 'Preparar una nueva ejecución' para continuar."
+        )
 
     @Slot(str)
     def _on_failed(self, detail: str) -> None:
@@ -2273,9 +3110,9 @@ class PipelineWindow(QMainWindow):
         self.status.setText("El procesamiento no finalizó. La publicación anterior se conservó sin cambios.")
         if "WinError 5" in detail or "PermissionError" in detail or "Acceso denegado" in detail:
             message = (
-                "Windows mantuvo temporalmente ocupada la carpeta de resultados y no permitió activar la nueva "
-                "publicación. La versión anterior se conservó sin cambios. Cierre cualquier ventana del Explorador, "
-                "dashboard o reporte que esté usando esa carpeta y vuelva a intentarlo."
+                "Windows mantuvo temporalmente ocupada una carpeta de trabajo y no permitió conservar el nuevo "
+                "resultado. La publicación activa se mantuvo sin cambios. Cierre cualquier ventana del Explorador "
+                "o reporte que esté usando esas rutas y vuelva a intentarlo."
             )
         else:
             message = (
@@ -2301,6 +3138,34 @@ class PipelineWindow(QMainWindow):
     def _set_result_tabs_enabled(self, enabled: bool) -> None:
         for index in range(1, self.tabs.count()):
             self.tabs.setTabEnabled(index, enabled)
+
+    @staticmethod
+    def _sampling_result_label(value: object) -> str:
+        """Adapta textos de resultados históricos a la terminología vigente.
+
+        Los reportes nuevos ya usan «temporada» para subproject_name y «evento de
+        muestreo» para deployment; esta conversión solo aplica a resultados
+        generados con versiones anteriores.
+        """
+        text = str(value)
+        replacements = (
+            ("La instalación no tiene un evento de muestreo asignado", "El evento de muestreo no tiene una temporada asignada"),
+            ("El evento de muestreo no usa el formato requerido", "La temporada de muestreo no usa el formato requerido"),
+            ("La fecha de captura no corresponde temporalmente al evento", "La fecha de captura no corresponde temporalmente a la temporada"),
+            ("Fechas incompatibles con el evento", "Fechas incompatibles con la temporada"),
+            ("Sin instalación de cámara asociada", "Sin evento de muestreo asociado"),
+            ("Sin evento de muestreo asignado", "Sin temporada de muestreo asignada"),
+            ("Evento de muestreo con formato no válido", "Temporada de muestreo con formato no válido"),
+            ("Periodo de instalación no válido", "Periodo del evento de muestreo no válido"),
+            ("Sin instalaciones de cámara", "Sin eventos de muestreo"),
+            ("No se encontraron instalaciones asociadas", "No se encontraron eventos de muestreo asociados"),
+            ("La instalación tiene un periodo de operación inválido", "El evento de muestreo tiene un periodo de operación inválido"),
+            ("La instalación se encuentra completamente fuera del periodo seleccionado", "El evento de muestreo se encuentra fuera del periodo seleccionado"),
+            ("El proyecto y la cámara no aparecen en el archivo de instalaciones", "El evento de muestreo del proyecto no aparece en deployments.csv"),
+        )
+        for old, new in replacements:
+            text = text.replace(old, new)
+        return text
 
     def _render_result(self, result: dict) -> None:
         raw, silver = result.get("raw_counts", {}), result.get("silver_counts", {})
@@ -2328,10 +3193,12 @@ class PipelineWindow(QMainWindow):
             "los controles del periodo, integridad y análisis."
         )
         excluded_summary = result.get("excluded_project_summary", [])
+        self.excluded_projects_empty.setVisible(not excluded_summary)
+        self.excluded_projects_table.setVisible(bool(excluded_summary))
         if excluded_summary:
             cause_counts: dict[str, int] = {}
             for item in excluded_summary:
-                cause = str(item.get("categoria_exclusion", "Sin clasificar"))
+                cause = self._sampling_result_label(item.get("categoria_exclusion", "Sin clasificar"))
                 cause_counts[cause] = cause_counts.get(cause, 0) + 1
             self._log("Causas generales de los proyectos excluidos:")
             for cause, count in sorted(cause_counts.items(), key=lambda pair: (-pair[1], pair[0])):
@@ -2349,15 +3216,19 @@ class PipelineWindow(QMainWindow):
         )
         self.excluded_projects_table.setRowCount(len(excluded_summary))
         for row, item in enumerate(excluded_summary):
-            cause = str(item.get("categoria_exclusion", ""))
+            cause = self._sampling_result_label(item.get("categoria_exclusion", ""))
             example = str(item.get("ejemplo_exclusion", "")).strip()
             if example:
                 cause += f"\nEjemplo encontrado: {example}"
             values = (
-                item.get("project_id", ""), item.get("proyecto", ""), item.get("archivos_images", 0),
-                item.get("registros_leidos", 0), item.get("instalaciones", 0),
-                item.get("eventos_declarados", 0), cause,
-                item.get("detalle_exclusion", ""),
+                item.get("project_id", ""), item.get("proyecto", ""),
+                _format_integer(item.get("archivos_images", 0)),
+                _format_integer(item.get("registros_leidos", 0)),
+                # Los nombres anteriores se aceptan para resultados históricos.
+                _format_integer(item.get("eventos_muestreo", item.get("instalaciones", 0))),
+                _format_integer(item.get("temporadas_declaradas", item.get("eventos_declarados", 0))),
+                cause,
+                self._sampling_result_label(item.get("detalle_exclusion", "")),
             )
             for column, value in enumerate(values):
                 cell = QTableWidgetItem(str(value))
@@ -2370,13 +3241,29 @@ class PipelineWindow(QMainWindow):
         summary = result.get("project_summary", [])
         self.project_summary_table.setRowCount(len(summary))
         for row, item in enumerate(summary):
-            values = (item.get("project_id", ""), item.get("proyecto", ""), item.get("corporacion", ""), item.get("camaras", 0), item.get("eventos", 0), item.get("especies", 0), item.get("registros", 0))
+            values = (
+                item.get("project_id", ""), item.get("proyecto", ""), item.get("corporacion", ""),
+                # Los nombres anteriores se aceptan para resultados históricos.
+                _format_integer(item.get("eventos_muestreo", item.get("camaras", 0))),
+                _format_integer(item.get("temporadas", item.get("eventos", 0))),
+                _format_integer(item.get("especies", 0)),
+                _format_integer(item.get("registros", 0)),
+            )
             for column, value in enumerate(values):
                 self.project_summary_table.setItem(row, column, QTableWidgetItem(str(value)))
         self._log("")
-        self._log("El procesamiento finalizó correctamente y la nueva publicación quedó disponible.")
-        self._log(f"Datos publicados para el dashboard: {result['output_path']}")
-        self._log(f"Informes del procesamiento: {result['reports_path']}")
+        if result.get("active_published"):
+            self._log("El procesamiento finalizó y la nueva publicación quedó activa.")
+            self._log(f"Datos publicados para el dashboard: {result['output_path']}")
+        else:
+            self._log("El procesamiento finalizó sin modificar la publicación activa del dashboard.")
+            self._log(
+                "Revise el resultado y utilice 'Activar datos en el dashboard' cuando corresponda."
+            )
+            self._log(f"Datos del resultado histórico: {result['output_path']}")
+        self._log(f"Informes de esta ejecución: {result['reports_path']}")
+        if result.get("historical_path"):
+            self._log(f"Resultado histórico conservado en: {result['historical_path']}")
         self._log(
             f"Archivos principales: {len(result.get('silver_counts', {}))} Parquet de datos validados, "
             f"{len(result.get('gold_counts', {}))} Parquet para el dashboard y manifiesto. "
@@ -2391,19 +3278,23 @@ class PipelineWindow(QMainWindow):
         self.console.appendPlainText(message)
 
     @Slot()
-    def open_output(self) -> None:
-        """Abre la carpeta de datos publicados."""
-        path = Path(self.output_path.text()).expanduser().resolve()
-        if path.exists():
-            os.startfile(path)  # type: ignore[attr-defined]
+    def open_historical_output(self) -> None:
+        """Abre la carpeta autocontenida de la última ejecución."""
+        if self.last_result and self.last_result.get("historical_path"):
+            path = Path(self.last_result["historical_path"])
+            if path.is_dir():
+                os.startfile(path)  # type: ignore[attr-defined]
 
     @Slot()
     def open_quality_report(self) -> None:
         """Abre el reporte HTML de la última ejecución."""
-        if self.last_result:
-            report = Path(self.last_result["quality_report_path"])
-            if report.is_file():
-                webbrowser.open(report.as_uri())
+        report = (
+            Path(self.last_result["quality_report_path"])
+            if self.last_result and self.last_result.get("quality_report_path")
+            else Path(self.reports_path.text()).expanduser().resolve() / "quality_report.html"
+        )
+        if report.is_file():
+            webbrowser.open(report.as_uri())
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Evita cerrar la ventana mientras exista una tarea activa."""
@@ -2412,6 +3303,15 @@ class PipelineWindow(QMainWindow):
                 self,
                 "Procesamiento en curso",
                 "Espere a que finalice el procesamiento o utilice 'Detener procesamiento' antes de cerrar la aplicación.",
+                QMessageBox.Icon.Information,
+            )
+            event.ignore()
+            return
+        if self.activation_thread and self.activation_thread.isRunning():
+            _show_dialog(
+                self,
+                "Activación en curso",
+                "Espere a que termine la activación del resultado histórico antes de cerrar la aplicación.",
                 QMessageBox.Icon.Information,
             )
             event.ignore()
@@ -2435,10 +3335,15 @@ class PipelineWindow(QMainWindow):
             event.ignore()
             return
         if self.deployment_worker_thread and self.deployment_worker_thread.isRunning():
+            close_message = (
+                "Espere a que el servidor confirme el resultado antes de cerrar la aplicación."
+                if self.server_activation_started
+                else "Espere a que termine la operación o seleccione «Detener operación» antes de cerrar."
+            )
             _show_dialog(
                 self,
                 "Operación remota en curso",
-                "Espere a que termine la operación o utilice 'Detener operación' antes de cerrar la aplicación.",
+                close_message,
                 QMessageBox.Icon.Information,
             )
             event.ignore()

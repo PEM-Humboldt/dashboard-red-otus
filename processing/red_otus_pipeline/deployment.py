@@ -10,10 +10,12 @@ import shlex
 import socket
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable, Literal
+
+from .packaging import publication_data_context
 
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -26,7 +28,7 @@ class DeploymentError(RuntimeError):
 
 
 class DeploymentCancelled(Exception):
-    """Indica que el usuario canceló una transferencia o verificación."""
+    """Indica que el usuario detuvo una tarea de despliegue."""
 
 
 class UnknownHostFingerprint(DeploymentError):
@@ -96,6 +98,11 @@ class PackageInfo:
     favorite_count: int
     components: tuple[str, ...]
     size_bytes: int
+    created_at_utc: str = ""
+    publication_name: str = ""
+    source_run_id: str = ""
+    data_context: dict[str, object] = field(default_factory=dict)
+    compressed_component_bytes: dict[str, int] = field(default_factory=dict)
 
 
 def _sha256(path: Path) -> str:
@@ -142,7 +149,8 @@ def inspect_update_package(package_path: Path, checksum_path: Path | None = None
         raise ValueError("La huella SHA-256 del ZIP no coincide")
     try:
         with zipfile.ZipFile(package) as archive:
-            names = archive.namelist()
+            entries = archive.infolist()
+            names = [entry.filename for entry in entries]
             if len(names) != len(set(names)):
                 raise ValueError("El ZIP contiene nombres de archivo duplicados")
             for name in names:
@@ -171,8 +179,21 @@ def inspect_update_package(package_path: Path, checksum_path: Path | None = None
             expected_files.discard("FILES.sha256")
             if registered != expected_files:
                 raise ValueError("FILES.sha256 no cubre exactamente el contenido del paquete")
+            if isinstance(metadata, dict) and not metadata.get("data_context") and "data/manifest.json" in registered:
+                manifest = json.loads(archive.read("data/manifest.json").decode("utf-8-sig"))
+                if isinstance(manifest, dict):
+                    metadata["data_context"] = publication_data_context(manifest)
+            compressed_component_bytes: dict[str, int] = {}
+            for entry in entries:
+                component, separator, _ = entry.filename.partition("/")
+                if separator and not entry.is_dir():
+                    compressed_component_bytes[component] = (
+                        compressed_component_bytes.get(component, 0) + entry.compress_size
+                    )
     except (zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError("El ZIP o su metadato RELEASE.json no son válidos") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError("RELEASE.json no contiene metadatos de una actualización")
     release_id = str(metadata.get("release_id", ""))
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", release_id):
         raise ValueError("RELEASE.json no contiene un release_id válido")
@@ -189,6 +210,11 @@ def inspect_update_package(package_path: Path, checksum_path: Path | None = None
         favorite_count=int(metadata.get("favorite_count", 0)),
         components=components,
         size_bytes=package.stat().st_size,
+        created_at_utc=str(metadata.get("created_at_utc") or ""),
+        publication_name=str(metadata.get("publication_name") or ""),
+        source_run_id=str(metadata.get("source_run_id") or ""),
+        data_context=metadata["data_context"] if isinstance(metadata.get("data_context"), dict) else {},
+        compressed_component_bytes=compressed_component_bytes,
     )
 
 
@@ -343,12 +369,24 @@ class SSHDeploymentClient:
         updater = shlex.quote(self.profile.updater_path)
         rollback = shlex.quote(self.profile.rollback_path)
         command = (
-            f"test -d {root} && test -x {updater} && test -x {rollback} && "
-            f"printf 'release='; readlink -f {root}/releases/current; "
+            f"test -d {root} && test -x {updater} && test -x {rollback} || "
+            "{ echo 'No están disponibles los scripts de publicación en el servidor' >&2; exit 1; }; "
+            f"printf 'release='; readlink -e {root}/releases/current || exit 1; "
             f"printf '\\nactivated_at='; stat -c '%y' {root}/releases/current; "
             f"printf '\\ndisk_kb='; df -Pk {root} | awk 'NR==2 {{print $4}}'; "
             "printf '\\ndocker='; systemctl is-active docker; "
-            f"printf '\\nupdater_meta='; stat -c '%U:%G %a' {updater}"
+            f"printf '\\nupdater_meta='; stat -c '%U:%G %a' {updater}; "
+            f"release_file={root}/releases/current/RELEASE.json; "
+            "if test -r \"$release_file\"; then "
+            "printf 'release_metadata='; python3 -c "
+            + shlex.quote(
+                "import json, sys; "
+                "m = json.load(open(sys.argv[1], encoding='utf-8-sig')); "
+                "print(json.dumps({k: m.get(k) for k in "
+                "('created_at_utc', 'publication_name', 'cutoff_date', 'favorite_count', 'source_run_id', "
+                "'data_context')}))"
+            )
+            + ' "$release_file" 2>/dev/null || printf "{}\\n"; fi'
         )
         output = self._checked(command, timeout=30)
         values: dict[str, str] = {}
@@ -361,9 +399,14 @@ class SSHDeploymentClient:
                 f"Docker no está activo en el servidor (estado: {values.get('docker', 'desconocido')})"
             )
         release = Path(values.get("release", "")).name
+        try:
+            metadata = json.loads(values.get("release_metadata", "{}"))
+        except ValueError:
+            metadata = {}
         return {
             "release_id": release,
             "release_activated_at": values.get("activated_at", ""),
+            "release_metadata": metadata if isinstance(metadata, dict) else {},
             "disk_available_bytes": int(values.get("disk_kb", "0") or 0) * 1024,
             "docker_status": values.get("docker", "desconocido"),
             "updater_meta": values.get("updater_meta", "desconocido"),
@@ -388,6 +431,12 @@ class SSHDeploymentClient:
             sftp.close()
 
     def deploy(self, info: PackageInfo, progress: ProgressCallback | None = None) -> dict[str, object]:
+        """Transfiere un ZIP verificado y confirma la publicación activa.
+
+        El actualizador del servidor puede instalar el paquete, reactivar una
+        versión existente o confirmar que ya está activa. El cliente comprueba
+        el identificador activo y exige una respuesta HTTP 200 del dashboard.
+        """
         def emit(current: int, total: int, message: str) -> None:
             if self.cancelled():
                 raise DeploymentCancelled()
@@ -397,12 +446,12 @@ class SSHDeploymentClient:
         before = self.inspect()
         if int(before["disk_available_bytes"]) < info.size_bytes * 3:
             raise DeploymentError("El servidor no tiene espacio suficiente para transferir y activar el paquete")
-        upload_dir = f"/tmp/red-otus-upload-{self.profile.username}"
+        upload_dir = self._checked("mktemp -d /tmp/red-otus-upload.XXXXXXXX")
+        if not re.fullmatch(r"/tmp/red-otus-upload\.[A-Za-z0-9]{8}", upload_dir):
+            raise DeploymentError("El servidor no devolvió una ruta válida para la transferencia")
         remote_zip = f"{upload_dir}/{info.package_path.name}"
         remote_checksum = f"{upload_dir}/{info.checksum_path.name}"
         quoted_dir = shlex.quote(upload_dir)
-        self._checked(f"mkdir -p -m 700 {quoted_dir}")
-        emit(1, 6, "Conexión y precondiciones verificadas")
 
         def transferred(done: int, total: int) -> None:
             if self.cancelled():
@@ -411,6 +460,7 @@ class SSHDeploymentClient:
                 progress(2, 6, f"Transfiriendo paquete: {done * 100 // max(total, 1)} %")
 
         try:
+            emit(1, 6, "Conexión y precondiciones verificadas")
             self._upload(info.package_path, remote_zip, transferred)
             self._upload(info.checksum_path, remote_checksum, lambda _done, _total: None)
             emit(3, 6, "Comprobando SHA-256 en el servidor")
@@ -419,7 +469,7 @@ class SSHDeploymentClient:
             )
             if remote_hash.casefold() != info.sha256.casefold():
                 raise DeploymentError("La huella del archivo recibido no coincide con el paquete local")
-            emit(4, 6, "Activando la nueva release")
+            emit(4, 0, "El servidor está verificando el paquete y la disponibilidad del dashboard…")
             command = " ".join(
                 (
                     "flock",
@@ -430,17 +480,10 @@ class SSHDeploymentClient:
                     shlex.quote(remote_checksum),
                 )
             )
-            self._checked(command, sudo=True, timeout=420)
-            emit(5, 6, "Verificando release activa y respuesta HTTP")
-            active = Path(
-                self._checked(
-                    f"readlink -f {shlex.quote(self.profile.remote_root)}/releases/current"
-                )
-            ).name
-            if active != info.release_id:
-                raise DeploymentError(
-                    f"El servidor dejó activa la release {active}, no {info.release_id}"
-                )
+            output = self._checked(command, sudo=True, timeout=900)
+            match = re.search(r"^activation_result=(already_active|reactivated|activated)$", output, re.MULTILINE)
+            outcome = match.group(1) if match else "activated"
+            emit(5, 6, "Verificando la versión activa y la respuesta HTTP")
             http = self._checked(
                 f"curl -fsS -o /dev/null -w '%{{http_code}}' {shlex.quote(self.profile.health_url)}",
                 timeout=40,
@@ -448,12 +491,19 @@ class SSHDeploymentClient:
             if http != "200":
                 raise DeploymentError(f"La comprobación HTTP devolvió {http}")
             after = self.inspect()
+            active = after["release_id"]
+            if active != info.release_id:
+                raise DeploymentError(f"El servidor informa otra versión activa: {active}")
             emit(6, 6, "Actualización verificada correctamente")
             return {
                 "status": "success",
+                "outcome": outcome,
+                "release_metadata": after.get("release_metadata", {}),
                 "host": self.profile.host,
-                "previous_release": before["release_id"],
-                "previous_release_activated_at": before.get("release_activated_at", ""),
+                "previous_release": before["release_id"] if outcome != "already_active" else None,
+                "previous_release_activated_at": (
+                    before.get("release_activated_at", "") if outcome != "already_active" else None
+                ),
                 "active_release": active,
                 "active_release_activated_at": after.get("release_activated_at", ""),
                 "http_status": 200,
@@ -464,16 +514,22 @@ class SSHDeploymentClient:
             try:
                 self._exec(
                     f"rm -f -- {shlex.quote(remote_zip)} {shlex.quote(remote_checksum)} "
-                    f"{shlex.quote(remote_zip + '.part')} {shlex.quote(remote_checksum + '.part')}",
+                    f"{shlex.quote(remote_zip + '.part')} {shlex.quote(remote_checksum + '.part')}; "
+                    f"rmdir -- {quoted_dir}",
                     timeout=30,
                 )
             except Exception:
                 pass
 
     def rollback(self, progress: ProgressCallback | None = None) -> dict[str, object]:
+        """Restaura la publicación de datos anterior y verifica el dashboard.
+
+        El servidor vuelve a iniciar el servicio con su imagen Docker actual.
+        El cliente comprueba que cambió la publicación y que responde con HTTP 200.
+        """
         before = self.inspect()
         if progress:
-            progress(1, 3, "Ejecutando la reversión controlada")
+            progress(1, 0, "El servidor está restaurando la versión anterior y verificando el dashboard…")
         self._checked(
             " ".join(
                 (
@@ -484,7 +540,7 @@ class SSHDeploymentClient:
                 )
             ),
             sudo=True,
-            timeout=420,
+            timeout=900,
         )
         if progress:
             progress(2, 3, "Verificando la versión restaurada")
@@ -499,6 +555,7 @@ class SSHDeploymentClient:
             progress(3, 3, "Reversión verificada correctamente")
         return {
             "status": "rolled_back",
+            "release_metadata": after.get("release_metadata", {}),
             "host": self.profile.host,
             "previous_release": before["release_id"],
             "previous_release_activated_at": before.get("release_activated_at", ""),

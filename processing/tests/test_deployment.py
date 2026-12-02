@@ -83,7 +83,8 @@ class DeploymentContractTests(unittest.TestCase):
                     "activated_at=2026-11-09 19:15:20.000000000 -0500\n"
                     "disk_kb=1024\n"
                     "docker=active\n"
-                    "updater_meta=root:root 755"
+                    "updater_meta=root:root 755\n"
+                    'release_metadata={"cutoff_date":"2026-11-07","favorite_count":0}'
                 )
 
         client = InspectClient(profile, Authentication(password="temporary"))
@@ -93,6 +94,7 @@ class DeploymentContractTests(unittest.TestCase):
             result["release_activated_at"], "2026-11-09 19:15:20.000000000 -0500"
         )
         self.assertIn("activated_at", client.assert_command)
+        self.assertEqual(result["release_metadata"], {"cutoff_date": "2026-11-07", "favorite_count": 0})
 
     def test_inspects_integral_update_package(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -153,10 +155,11 @@ class DeploymentContractTests(unittest.TestCase):
                 def __init__(self) -> None:
                     super().__init__(profile, Authentication(password="temporary"))
                     self.commands: list[tuple[str, bool]] = []
+                    self.active = "release-before"
 
                 def inspect(self) -> dict[str, object]:
                     return {
-                        "release_id": "release-before",
+                        "release_id": self.active,
                         "disk_available_bytes": info.size_bytes * 10,
                         "docker_status": "active",
                         "host": profile.host,
@@ -167,10 +170,13 @@ class DeploymentContractTests(unittest.TestCase):
 
                 def _checked(self, command: str, sudo: bool = False, timeout: int = 240) -> str:
                     self.commands.append((command, sudo))
+                    if command.startswith("mktemp"):
+                        return "/tmp/red-otus-upload.test1234"
+                    if command.startswith("flock"):
+                        self.active = info.release_id
+                        return "activation_result=reactivated"
                     if command.startswith("sha256sum"):
                         return info.sha256
-                    if command.startswith("readlink"):
-                        return f"/opt/red-otus/releases/{info.release_id}"
                     if command.startswith("curl"):
                         return "200"
                     return ""
@@ -182,6 +188,7 @@ class DeploymentContractTests(unittest.TestCase):
             client = FakeClient()
             result = client.deploy(info)
             self.assertEqual(result["active_release"], info.release_id)
+            self.assertEqual(result["outcome"], "reactivated")
             updater = [item for item in client.commands if profile.updater_path in item[0]]
             self.assertEqual(len(updater), 1)
             self.assertTrue(updater[0][1])

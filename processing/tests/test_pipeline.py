@@ -15,7 +15,13 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from red_otus_pipeline.config import PipelineConfig
-from red_otus_pipeline.engine import _hill, _independent_records, _replace_with_retries, run_pipeline
+from red_otus_pipeline.engine import (
+    _hill,
+    _independent_records,
+    _replace_with_retries,
+    _species_rows,
+    run_pipeline,
+)
 from red_otus_pipeline.gui import (
     PipelineWorker,
     ProcessingCancelled,
@@ -24,6 +30,13 @@ from red_otus_pipeline.gui import (
     _project_root,
     _resources_dir,
 )
+from red_otus_pipeline.history import (
+    activate_historical_execution,
+    delete_historical_execution,
+    load_historical_catalog,
+    rename_historical_execution,
+)
+from red_otus_pipeline import history as history_module
 from red_otus_pipeline.input_inspection import inspect_input
 from red_otus_pipeline.quality import QualityLog
 from red_otus_pipeline.reports import excluded_project_summary, write_quality_html
@@ -64,9 +77,11 @@ class CalculationTests(unittest.TestCase):
 
     def test_project_layout_paths_are_resolved_from_source(self) -> None:
         root = _project_root()
-        self.assertTrue((root / "processing" / "input" / "raw").is_dir())
+        self.assertTrue((root / "1_input").is_dir())
+        self.assertTrue((root / "3_output").is_dir())
+        self.assertTrue((root / "2_Iniciar_procesamiento.bat").is_file())
         self.assertTrue((root / "dashboard" / "data").is_dir())
-        self.assertTrue((root / "processing" / "input" / "spatial").is_dir())
+        self.assertTrue((root / "1_input" / "spatial").is_dir())
         self.assertTrue((_resources_dir() / "styles.qss").is_file())
         self.assertTrue((_resources_dir() / "red_otus.svg").is_file())
         self.assertTrue((_resources_dir() / "combo_arrow.svg").is_file())
@@ -102,6 +117,51 @@ class CalculationTests(unittest.TestCase):
             }
         )
         self.assertEqual(len(_independent_records(frame, 0)), 3)
+
+    def test_species_metrics_preserve_contract_without_usable_events(self) -> None:
+        observations = pd.DataFrame(
+            {
+                "sp_binomial": ["Puma concolor"],
+                "subproject_name": [pd.NA],
+                "deployment_key": ["1||A"],
+                "photo_datetime": pd.to_datetime(["2025-01-01 07:00:00"]),
+            }
+        )
+        taxonomy = pd.DataFrame(
+            {
+                "sp_binomial": ["Puma concolor"],
+                "class": ["Mammalia"],
+            }
+        )
+        deployments = pd.DataFrame(
+            columns=[
+                "deployment_key",
+                "subproject_name",
+                "effective_start_date",
+                "effective_end_date",
+            ]
+        )
+
+        result = _species_rows(
+            observations,
+            observations.copy(),
+            deployments,
+            taxonomy,
+            "ALL",
+        )
+
+        self.assertEqual(len(result), 1)
+        self.assertTrue(
+            {
+                "metric_event",
+                "occupancy",
+                "frequency",
+                "diurnality",
+                "detected_deployments",
+                "eligible_deployments",
+            }.issubset(result.columns)
+        )
+        self.assertTrue(pd.isna(result.loc[0, "occupancy"]))
 
     def test_duration_uses_clock_format(self) -> None:
         self.assertEqual(_format_duration(172.34), "00:02:52")
@@ -144,7 +204,7 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(overview["situations_by_status"]["Resuelto automáticamente"], 1)
         timestamp_rule = next(item for item in quality.rule_counts() if item["rule"] == "TIMESTAMP_INVALID")
         self.assertIn("timestamp del registro está vacío", timestamp_rule["description"])
-        self.assertIn("asignarse a un evento", timestamp_rule["result"])
+        self.assertIn("periodo de su evento de muestreo", timestamp_rule["result"])
         with tempfile.TemporaryDirectory() as temporary:
             report = Path(temporary) / "quality.html"
             write_quality_html(
@@ -179,7 +239,7 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result.loc[0, "project_id"], "2")
         self.assertEqual(result.loc[0, "registros_leidos"], 2)
-        self.assertEqual(result.loc[0, "categoria_exclusion"], "Evento de muestreo con formato no válido")
+        self.assertEqual(result.loc[0, "categoria_exclusion"], "Temporada de muestreo con formato no válido")
         self.assertEqual(result.loc[0, "ejemplo_exclusion"], "OCT_2025")
         self.assertIn("2 registros", result.loc[0, "detalle_exclusion"])
 
@@ -252,15 +312,20 @@ class PublicationTests(unittest.TestCase):
 
             progress_stages: list[str] = []
             reports = root / "processing_reports"
+            history = root / "processing_output"
             reports.mkdir()
             (reports / "gallery_optimization.json").write_text('{"status":"preserved"}', encoding="utf-8")
             (reports / "gallery_optimization.csv").write_text("status\npreserved\n", encoding="utf-8")
             result = run_pipeline(
                 PipelineConfig(
                     raw_path=raw, output_path=output, reports_path=reports,
+                    history_path=history, execution_name="Corte institucional noviembre 2026",
                     start_date=date(2025, 1, 1), cutoff_date=date(2026, 9, 4),
                     dashboard_title="Iniciativa de prueba",
                     corporation_overrides=(("1", "CORPORACIÓN DE PRUEBA"),),
+                    source_archive_name="initiative-test.zip",
+                    source_archive_sha256="a" * 64,
+                    source_archive_bytes=12345,
                 ),
                 lambda stage, _value, _message: progress_stages.append(stage),
             )
@@ -315,6 +380,57 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(result["raw_counts"]["images"], 6)
             self.assertEqual(result["silver_counts"]["fact_observation"], 3)
             self.assertEqual(result["project_outcome"], {"input": 1, "published": 1, "excluded": 0})
+            self.assertEqual(
+                result["source_archive"],
+                {"file": "initiative-test.zip", "bytes": 12345, "sha256": "a" * 64},
+            )
+            historical_path = Path(result["historical_path"])
+            self.assertTrue((historical_path / "data" / "manifest.json").is_file())
+            self.assertTrue((historical_path / "reports" / "quality_report.html").is_file())
+            execution_metadata = json.loads((historical_path / "execution.json").read_text(encoding="utf-8"))
+            self.assertEqual(execution_metadata["display_name"], "Corte institucional noviembre 2026")
+            self.assertEqual(execution_metadata["source_archive"]["file"], "initiative-test.zip")
+            catalog = load_historical_catalog(history, output)
+            self.assertEqual(len(catalog.executions), 1)
+            self.assertTrue(catalog.executions[0].active)
+            activated_data = root / "activated_data"
+            activated_reports = root / "activated_reports"
+            activation = activate_historical_execution(
+                historical_path, activated_data, activated_reports
+            )
+            self.assertEqual(activation["status"], "activated")
+            self.assertEqual(
+                json.loads((activated_data / "manifest.json").read_text(encoding="utf-8"))["run_id"],
+                result["run_id"],
+            )
+            self.assertTrue((activated_reports / "quality_report.html").is_file())
+            (activated_data / "active-marker.txt").write_text("previous-data", encoding="utf-8")
+            (activated_reports / "active-marker.txt").write_text("previous-reports", encoding="utf-8")
+            replace_calls = {"count": 0}
+            original_replace = history_module._replace_with_retries
+
+            def fail_report_activation(source: Path, target: Path, attempts: int = 8) -> None:
+                replace_calls["count"] += 1
+                if replace_calls["count"] == 4:
+                    raise PermissionError("simulated activation failure")
+                original_replace(source, target, attempts)
+
+            with patch(
+                "red_otus_pipeline.history._replace_with_retries",
+                side_effect=fail_report_activation,
+            ):
+                with self.assertRaises(PermissionError):
+                    activate_historical_execution(
+                        historical_path, activated_data, activated_reports
+                    )
+            self.assertEqual(
+                (activated_data / "active-marker.txt").read_text(encoding="utf-8"),
+                "previous-data",
+            )
+            self.assertEqual(
+                (activated_reports / "active-marker.txt").read_text(encoding="utf-8"),
+                "previous-reports",
+            )
             self.assertEqual(result["excluded_project_summary"], [])
             self.assertIn("registros", result["project_summary"][0])
             self.assertNotIn("observaciones", result["project_summary"][0])
@@ -328,6 +444,46 @@ class PublicationTests(unittest.TestCase):
             self.assertIn("publish", progress_stages)
 
             published_manifest = (output / "manifest.json").read_text(encoding="utf-8")
+            published_report = (reports / "quality_report.json").read_text(encoding="utf-8")
+
+            history_only_result = run_pipeline(
+                PipelineConfig(
+                    raw_path=raw,
+                    output_path=output,
+                    reports_path=reports,
+                    history_path=history,
+                    execution_name="Consulta interna sin activar",
+                    publish_active=False,
+                    start_date=date(2025, 1, 1),
+                    cutoff_date=date(2026, 9, 4),
+                    dashboard_title="Resultado pendiente",
+                    corporation_overrides=(("1", "CORPORACIÓN DE PRUEBA"),),
+                )
+            )
+            self.assertFalse(history_only_result["active_published"])
+            self.assertTrue(Path(history_only_result["historical_path"]).is_dir())
+            self.assertTrue(
+                Path(history_only_result["output_path"]).is_relative_to(
+                    Path(history_only_result["historical_path"])
+                )
+            )
+            self.assertEqual((output / "manifest.json").read_text(encoding="utf-8"), published_manifest)
+            self.assertEqual((reports / "quality_report.json").read_text(encoding="utf-8"), published_report)
+            history_catalog = load_historical_catalog(history, output)
+            self.assertEqual(len(history_catalog.executions), 2)
+            self.assertEqual(sum(item.active for item in history_catalog.executions), 1)
+            inactive_entry = next(item for item in history_catalog.executions if not item.active)
+            self.assertGreater(inactive_entry.size_bytes, 0)
+            rename_historical_execution(inactive_entry.path, "Consulta interna renombrada")
+            renamed_catalog = load_historical_catalog(history, output)
+            renamed_entry = next(item for item in renamed_catalog.executions if not item.active)
+            self.assertEqual(renamed_entry.display_name, "Consulta interna renombrada")
+            with self.assertRaisesRegex(ValueError, "ejecución activa"):
+                delete_historical_execution(historical_path, history, output)
+            deleted_metadata = delete_historical_execution(renamed_entry.path, history, output)
+            self.assertEqual(deleted_metadata["display_name"], "Consulta interna renombrada")
+            self.assertFalse(renamed_entry.path.exists())
+            self.assertEqual(len(load_historical_catalog(history, output).executions), 1)
 
             def cancel_before_publication(stage: str, _value: float, _message: str) -> None:
                 if stage == "publish":

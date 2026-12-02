@@ -17,7 +17,7 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--raw", type=Path, required=True)
     command.add_argument("--output", type=Path, required=True)
     command.add_argument(
-        "--reports", type=Path, default=Path("processing_reports"),
+        "--reports", type=Path, default=Path("processing/.state/active_reports"),
         help="Carpeta independiente para informes de calidad y resúmenes operativos.",
     )
     command.add_argument("--shapefile", type=Path)

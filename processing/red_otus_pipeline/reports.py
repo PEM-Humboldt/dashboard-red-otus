@@ -24,17 +24,25 @@ STATUS_CLASS = {
 }
 
 
+def _n(value) -> str:
+    """Formatea enteros con el estándar colombiano: punto como separador de miles."""
+    try:
+        return f"{int(float(value)):,}".replace(",", ".")
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def project_summary(
     observations: pd.DataFrame,
     deployments: pd.DataFrame,
     projects: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Resume registros, eventos, especies y cámaras por proyecto."""
+    """Resume registros, temporadas, especies y eventos de muestreo por proyecto."""
     observation_stats = observations.groupby("project_id", as_index=False).agg(
-        registros=("project_id", "size"), eventos=("subproject_name", "nunique"), especies=("sp_binomial", "nunique")
+        registros=("project_id", "size"), temporadas=("subproject_name", "nunique"), especies=("sp_binomial", "nunique")
     )
     deployment_stats = deployments.groupby("project_id", as_index=False).agg(
-        camaras=("deployment_key", "nunique"),
+        eventos_muestreo=("deployment_key", "nunique"),
         corporacion=("Corporacion", lambda values: ", ".join(sorted(set(values.dropna().astype(str))))),
     )
     columns = [column for column in ("project_id", "project_short_name", "project_name") if column in projects]
@@ -45,7 +53,7 @@ def project_summary(
         preferred_name = preferred_name.fillna(result["project_name"])
     result.insert(1, "proyecto", preferred_name.fillna("Sin nombre"))
     result = result.drop(columns=[column for column in ("project_short_name", "project_name") if column in result])
-    for column in ("registros", "eventos", "especies", "camaras"):
+    for column in ("registros", "temporadas", "especies", "eventos_muestreo"):
         result[column] = result[column].fillna(0).astype(int)
     return result.sort_values(["registros", "project_id"], ascending=[False, True]).reset_index(drop=True)
 
@@ -55,11 +63,11 @@ EXCLUSION_CATEGORIES = {
     "TIMESTAMP_AFTER_END": "Fuera del periodo solicitado",
     "DEPLOYMENT_OUTSIDE_RANGE": "Fuera del periodo solicitado",
     "TIMESTAMP_INVALID": "Fechas de captura ausentes o no válidas",
-    "EVENT_YEAR_MISMATCH": "Fechas incompatibles con el evento",
-    "DEPLOYMENT_ORPHAN": "Sin instalación de cámara asociada",
-    "EVENT_NAME_MISSING": "Sin evento de muestreo asignado",
-    "EVENT_CODE_INVALID": "Evento de muestreo con formato no válido",
-    "DEPLOYMENT_PERIOD_REVERSED": "Periodo de instalación no válido",
+    "EVENT_YEAR_MISMATCH": "Fechas incompatibles con la temporada",
+    "DEPLOYMENT_ORPHAN": "Sin evento de muestreo asociado",
+    "EVENT_NAME_MISSING": "Sin temporada de muestreo asignada",
+    "EVENT_CODE_INVALID": "Temporada de muestreo con formato no válido",
+    "DEPLOYMENT_PERIOD_REVERSED": "Periodo del evento de muestreo no válido",
     "TAXON_EXCLUDED": "Identificación taxonómica insuficiente",
 }
 
@@ -74,7 +82,7 @@ def excluded_project_summary(
     """Explica por qué un proyecto de entrada no quedó disponible en el dashboard."""
     columns = [
         "project_id", "proyecto", "archivos_images", "registros_leidos",
-        "instalaciones", "eventos_declarados", "categoria_exclusion", "ejemplo_exclusion",
+        "eventos_muestreo", "temporadas_declaradas", "categoria_exclusion", "ejemplo_exclusion",
         "detalle_exclusion",
     ]
     project_ids = projects["project_id"].dropna().astype(str).str.strip()
@@ -97,8 +105,8 @@ def excluded_project_summary(
         registros_leidos=("project_id", "size"),
     )
     deployment_stats = deployments.groupby("project_id", as_index=False).agg(
-        instalaciones=("deployment_id", "nunique"),
-        eventos_declarados=("subproject_name", lambda values: values.astype("string").str.strip().replace("", pd.NA).nunique()),
+        eventos_muestreo=("deployment_id", "nunique"),
+        temporadas_declaradas=("subproject_name", lambda values: values.astype("string").str.strip().replace("", pd.NA).nunique()),
     )
 
     locators = []
@@ -147,7 +155,7 @@ def excluded_project_summary(
     result = catalog[catalog["project_id"].isin(excluded_ids)][["project_id", "proyecto"]]
     result = result.merge(image_stats, on="project_id", how="left")
     result = result.merge(deployment_stats, on="project_id", how="left")
-    for column in ("archivos_images", "registros_leidos", "instalaciones", "eventos_declarados"):
+    for column in ("archivos_images", "registros_leidos", "eventos_muestreo", "temporadas_declaradas"):
         result[column] = result[column].fillna(0).astype(int)
 
     categories: list[str] = []
@@ -164,10 +172,10 @@ def excluded_project_summary(
             category = "Archivo de registros vacío"
             example = ""
             detail = "El archivo images del proyecto no contiene registros para procesar."
-        elif int(row["instalaciones"]) == 0:
-            category = "Sin instalaciones de cámara"
+        elif int(row["eventos_muestreo"]) == 0:
+            category = "Sin eventos de muestreo"
             example = ""
-            detail = "No se encontraron instalaciones asociadas en deployments.csv."
+            detail = "No se encontraron eventos de muestreo asociados en deployments.csv."
         elif rules:
             category_values = {
                 EXCLUSION_CATEGORIES.get(rule, "Otras condiciones de calidad")
@@ -179,7 +187,7 @@ def excluded_project_summary(
                 "",
             )
             detail = "; ".join(
-                f"{QUALITY_RULES.get(rule, {}).get('title', rule)} ({count:,} registros)".replace(",", ".")
+                f"{QUALITY_RULES.get(rule, {}).get('title', rule)} ({_n(count)} registros)"
                 for rule, count, _ in rules[:3]
             )
             if len(rules) > 3:
@@ -224,8 +232,8 @@ def write_quality_html(
         "<tr>"
         f"<td>{_badge(str(rule.get('status', 'Situación no clasificada')))}</td>"
         f"<td>{escape(str(rule.get('title', rule['rule'])))}</td>"
-        f"<td class='number'>{int(rule['count']):,}</td>"
-        f"<td class='number'>{int(rule.get('distinct_cases', rule['count'])):,}</td>"
+        f"<td class='number'>{_n(rule['count'])}</td>"
+        f"<td class='number'>{_n(rule.get('distinct_cases', rule['count']))}</td>"
         f"<td>{escape(str(rule.get('description', '')))}</td>"
         f"<td>{escape(str(rule.get('result', '')))}</td>"
         f"<td>{_examples(rule.get('examples', []))}</td>"
@@ -304,7 +312,7 @@ def write_quality_html(
     def card(status: str, label: str) -> str:
         situations = int(situations_by_status.get(status, 0))
         affected = int(affected_by_status.get(status, 0))
-        return f"<div class='card'><div class='value'>{situations:,}</div><div>{escape(label)}</div><div class='card-note'>{affected:,} hallazgos registrados</div></div>"
+        return f"<div class='card'><div class='value'>{_n(situations)}</div><div>{escape(label)}</div><div class='card-note'>{_n(affected)} hallazgos registrados</div></div>"
 
     html = f"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -325,11 +333,11 @@ select,input[type=search]{{padding:8px 10px;border:1px solid #b9cad8;border-radi
 input[type=search]{{width:100%;box-sizing:border-box}} #visibleCount{{flex-basis:100%;font-size:13px}}
 @media(max-width:900px){{.cards{{grid-template-columns:repeat(2,1fr)}}}}
 </style></head><body><header><h1>Reporte de calidad de datos</h1><p>Ejecución {escape(run_id)}</p></header><main>
-<div class="notice"><strong>Cómo interpretar este reporte.</strong> Se registraron <strong>{int(overview.get('affected_records', counts.get('total', 0))):,} hallazgos</strong>, agrupados en <strong>{int(overview.get('situation_types', len(rules))):,} tipos de situación</strong> y asociados a {int(overview.get('affected_source_rows', 0)):,} filas de origen identificables. Una misma fila puede aparecer en más de una situación, por lo que los hallazgos no equivalen necesariamente al número de registros únicos. Cada estado indica si el dato fue excluido, se conservó con alguna limitación, se resolvió automáticamente o quedó fuera por un criterio esperado del análisis.</div>
-<div class="cards"><div class="card"><div class="value">{int(overview.get('situation_types', len(rules))):,}</div><div>Tipos de situación</div><div class="card-note">{int(overview.get('affected_records', counts.get('total', 0))):,} hallazgos registrados</div></div>
+<div class="notice"><strong>Cómo interpretar este reporte.</strong> Se registraron <strong>{_n(overview.get('affected_records', counts.get('total', 0)))} hallazgos</strong>, agrupados en <strong>{_n(overview.get('situation_types', len(rules)))} tipos de situación</strong> y asociados a {_n(overview.get('affected_source_rows', 0))} filas de origen identificables. Una misma fila puede aparecer en más de una situación, por lo que los hallazgos no equivalen necesariamente al número de registros únicos. Cada estado indica si el dato fue excluido, se conservó con alguna limitación, se resolvió automáticamente o quedó fuera por un criterio esperado del análisis.</div>
+<div class="cards"><div class="card"><div class="value">{_n(overview.get('situation_types', len(rules)))}</div><div>Tipos de situación</div><div class="card-note">{_n(overview.get('affected_records', counts.get('total', 0)))} hallazgos registrados</div></div>
 {card('Excluido por inconsistencia', 'Situaciones excluidas por inconsistencia')}{card('Procesado con limitación', 'Situaciones procesadas con limitación')}{card('Resuelto automáticamente', 'Situaciones resueltas automáticamente')}{card('Excluido por criterios de análisis', 'Exclusiones por criterios de análisis')}</div>
 <section><h2>Resumen y acciones sugeridas</h2><div class="table-wrap"><table><thead><tr><th>Estado</th><th>Situación</th><th>Registros afectados</th><th>Casos distintos</th><th>Qué significa</th><th>Resultado</th><th>Ejemplos</th><th>Qué puede revisar</th></tr></thead><tbody>{rule_rows}</tbody></table></div></section>
-<section><h2>Detalle de registros</h2><p class="muted">Esta tabla presenta una muestra estratificada de {len(visible_issues):,} filas, seleccionada a partir de {len(issues):,} hallazgos del detalle completo. Se reserva espacio para cada situación con el fin de mostrar ejemplos variados; por ello, la cantidad visible no representa la proporción real de cada situación. Los archivos CSV y Parquet contienen la totalidad del detalle.</p><div class="controls"><label class="control" for="statusSituationFilter"><strong>Filtrar por estado y situación</strong><select id="statusSituationFilter"><option value="">Todos los estados y situaciones</option>{filter_options}</select></label><label class="control search" for="detailSearch"><strong>Buscar en la muestra visible</strong><input id="detailSearch" type="search" placeholder="Escriba archivo, identificador, campo, valor o texto…"></label><span id="visibleCount" class="muted" aria-live="polite"></span></div><div class="table-wrap"><table id="detailTable"><thead><tr>{headers}</tr></thead><tbody>{detail_rows}</tbody></table></div></section>
+<section><h2>Detalle de registros</h2><p class="muted">Esta tabla presenta una muestra estratificada de {_n(len(visible_issues))} filas, seleccionada a partir de {_n(len(issues))} hallazgos del detalle completo. Se reserva espacio para cada situación con el fin de mostrar ejemplos variados; por ello, la cantidad visible no representa la proporción real de cada situación. Los archivos CSV y Parquet contienen la totalidad del detalle.</p><div class="controls"><label class="control" for="statusSituationFilter"><strong>Filtrar por estado y situación</strong><select id="statusSituationFilter"><option value="">Todos los estados y situaciones</option>{filter_options}</select></label><label class="control search" for="detailSearch"><strong>Buscar en la muestra visible</strong><input id="detailSearch" type="search" placeholder="Escriba archivo, identificador, campo, valor o texto…"></label><span id="visibleCount" class="muted" aria-live="polite"></span></div><div class="table-wrap"><table id="detailTable"><thead><tr>{headers}</tr></thead><tbody>{detail_rows}</tbody></table></div></section>
 </main><script>
 const filter=document.getElementById('statusSituationFilter');
 const search=document.getElementById('detailSearch');

@@ -1,15 +1,13 @@
-"""Ejecuta la lectura, normalización, cálculo y publicación de los datos."""
+"""Valida los insumos y genera los datos y reportes del dashboard."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import shutil
 import time
 import uuid
-from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -21,6 +19,7 @@ import psutil
 
 from . import __version__
 from .config import PipelineConfig
+from .history import archive_execution
 from .quality import QualityLog
 from .reports import excluded_project_summary, project_summary, write_quality_html
 from .validation import validate_release
@@ -497,7 +496,23 @@ def _species_rows(
         metric["detected_deployments"] = metric["sp_binomial"].map(event_ind.groupby("sp_binomial")["deployment_key"].nunique())
         metric["eligible_deployments"] = denominator
         rows.append(metric)
-    result = pd.concat(rows, ignore_index=True) if rows else base.assign(metric_event=pd.NA)
+    if rows:
+        result = pd.concat(rows, ignore_index=True)
+    else:
+        # Conservar el esquema Gold cuando la selección no tiene temporadas
+        # utilizables. El ranking queda disponible sin métricas por temporada.
+        result = base.assign(
+            metric_event=pd.NA,
+            occupancy=np.nan,
+            detected_occasions=np.nan,
+            total_occasions=np.nan,
+            frequency=np.nan,
+            day_independent_records=np.nan,
+            independent_records_24h=np.nan,
+            diurnality=np.nan,
+            detected_deployments=np.nan,
+            eligible_deployments=0,
+        )
     result["selection_event"] = selection_event
     return result
 
@@ -630,7 +645,7 @@ def _validate_products(silver: dict[str, pd.DataFrame], gold: dict[str, pd.DataF
         raise ValueError("Los registros independientes no pueden superar los registros incluidos")
     indicator_key = ["scope_type", "scope_id", "event_id", "interval_minutes"]
     if indicators.duplicated(indicator_key).any():
-        raise ValueError("Los indicadores contienen filas duplicadas por alcance, evento e intervalo")
+        raise ValueError("Los indicadores contienen filas duplicadas por alcance, temporada e intervalo")
     unfiltered = indicators["interval_minutes"].eq(0)
     if not indicators.loc[unfiltered, "independent_records"].eq(indicators.loc[unfiltered, "images"]).all():
         raise ValueError("El intervalo sin filtro debe conservar todos los registros")
@@ -645,13 +660,19 @@ def _validate_products(silver: dict[str, pd.DataFrame], gold: dict[str, pd.DataF
 
 
 def run_pipeline(config: PipelineConfig, progress: Progress | None = None) -> dict[str, object]:
-    """Construye y publica una versión validada de todos los productos de datos."""
+    """Genera y valida los Parquet y los reportes de una ejecución.
+
+    Si se configura el histórico, guarda allí una copia autocontenida. La
+    publicación activa se reemplaza únicamente con `publish_active` habilitado.
+    La GUI guarda el resultado en el histórico para que el usuario lo active
+    por separado. La CLI habilita la publicación directa.
+    """
     progress = progress or _noop
     config.validate()
     reports_path = (
         config.reports_path
         if config.reports_path is not None
-        else config.output_path.parent / "processing_reports"
+        else config.output_path.parent / ".state" / "active_reports"
     ).resolve()
     started = time.perf_counter()
     process = psutil.Process(os.getpid())
@@ -680,8 +701,10 @@ def run_pipeline(config: PipelineConfig, progress: Progress | None = None) -> di
     reports_staging = reports_path.parent / f".{reports_path.name}.staging-{run_id}"
     staging.mkdir(parents=False, exist_ok=False)
     reports_staging.mkdir(parents=False, exist_ok=False)
-    (staging / ".gitkeep").write_text("\n", encoding="utf-8")
-    (reports_staging / ".gitkeep").write_text("\n", encoding="utf-8")
+    (staging / ".gitkeep").write_text("\n", encoding="utf-8", newline="\n")
+    (reports_staging / ".gitkeep").write_text("\n", encoding="utf-8", newline="\n")
+    historical_path: Path | None = None
+    historical_metadata: dict | None = None
     try:
         # Los reportes de galería pertenecen a una operación independiente de
         # la publicación analítica. Se conservan cuando existe una nueva
@@ -758,6 +781,8 @@ def run_pipeline(config: PipelineConfig, progress: Progress | None = None) -> di
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "initiative_name": config.initiative_name,
             "dashboard_title": config.dashboard_title,
+            "execution_name": config.execution_name.strip(),
+            "publication_mode": "active_and_history" if config.publish_active else "history_only",
             "timezone": config.timezone,
             "start_date": config.start_date.isoformat(),
             "cutoff_date": config.cutoff_date.isoformat(),
@@ -785,6 +810,15 @@ def run_pipeline(config: PipelineConfig, progress: Progress | None = None) -> di
             "memory_start_mb": round(memory_start / 1024**2, 2),
             "memory_end_mb": round(process.memory_info().rss / 1024**2, 2),
             "memory_peak_sampled_mb": round(max(memory_samples) / 1024**2, 2),
+            "source_archive": (
+                {
+                    "file": config.source_archive_name,
+                    "bytes": config.source_archive_bytes,
+                    "sha256": config.source_archive_sha256,
+                }
+                if config.source_archive_name and config.source_archive_sha256
+                else None
+            ),
             "sources": [{"file": path.name, "bytes": path.stat().st_size, "sha256": _sha256(path)} for path in source_files],
             "datasets": [
                 {
@@ -802,55 +836,87 @@ def run_pipeline(config: PipelineConfig, progress: Progress | None = None) -> di
                 "La publicación escrita no superó la validación final: "
                 + "; ".join(release_validation["failures"])
             )
-        progress("publish", 0.99, "Activando la nueva publicación")
-        backup = config.output_path.parent / f".{config.output_path.name}.previous-{run_id}"
-        reports_backup = reports_path.parent / f".{reports_path.name}.previous-{run_id}"
-        if backup.exists():
-            _remove_tree_with_retries(backup)
-        if reports_backup.exists():
-            _remove_tree_with_retries(reports_backup)
-        output_backed_up = False
-        reports_backed_up = False
-        output_published = False
-        reports_published = False
-        try:
-            if config.output_path.exists():
-                _replace_with_retries(config.output_path, backup)
-                output_backed_up = True
-            if reports_path.exists():
-                _replace_with_retries(reports_path, reports_backup)
-                reports_backed_up = True
-            _replace_with_retries(staging, config.output_path)
-            output_published = True
-            _replace_with_retries(reports_staging, reports_path)
-            reports_published = True
-        except Exception:
-            if output_published and config.output_path.exists():
-                _remove_tree_with_retries(config.output_path)
-            if reports_published and reports_path.exists():
-                _remove_tree_with_retries(reports_path)
-            if output_backed_up and backup.exists():
-                _replace_with_retries(backup, config.output_path)
-            if reports_backed_up and reports_backup.exists():
-                _replace_with_retries(reports_backup, reports_path)
-            raise
-        if backup.exists():
-            _remove_tree_with_retries(backup)
-        if reports_backup.exists():
-            _remove_tree_with_retries(reports_backup)
+        if config.history_path is not None:
+            progress("publish", 0.985, "Conservando el resultado en el histórico local")
+            historical_path, historical_metadata = archive_execution(
+                staging,
+                reports_staging,
+                config.history_path,
+                config.execution_name,
+                manifest,
+                config.selected_projects,
+            )
+        if config.publish_active:
+            progress("publish", 0.99, "Activando la nueva publicación")
+            backup = config.output_path.parent / f".{config.output_path.name}.previous-{run_id}"
+            reports_backup = reports_path.parent / f".{reports_path.name}.previous-{run_id}"
+            if backup.exists():
+                _remove_tree_with_retries(backup)
+            if reports_backup.exists():
+                _remove_tree_with_retries(reports_backup)
+            output_backed_up = False
+            reports_backed_up = False
+            output_published = False
+            reports_published = False
+            try:
+                if config.output_path.exists():
+                    _replace_with_retries(config.output_path, backup)
+                    output_backed_up = True
+                if reports_path.exists():
+                    _replace_with_retries(reports_path, reports_backup)
+                    reports_backed_up = True
+                _replace_with_retries(staging, config.output_path)
+                output_published = True
+                _replace_with_retries(reports_staging, reports_path)
+                reports_published = True
+            except Exception:
+                if output_published and config.output_path.exists():
+                    _remove_tree_with_retries(config.output_path)
+                if reports_published and reports_path.exists():
+                    _remove_tree_with_retries(reports_path)
+                if output_backed_up and backup.exists():
+                    _replace_with_retries(backup, config.output_path)
+                if reports_backed_up and reports_backup.exists():
+                    _replace_with_retries(reports_backup, reports_path)
+                raise
+            if backup.exists():
+                _remove_tree_with_retries(backup)
+            if reports_backup.exists():
+                _remove_tree_with_retries(reports_backup)
+        else:
+            progress("publish", 0.99, "Resultado histórico listo para revisión")
+            shutil.rmtree(staging)
+            shutil.rmtree(reports_staging)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         shutil.rmtree(reports_staging, ignore_errors=True)
+        if historical_path is not None:
+            _remove_tree_with_retries(historical_path)
         raise
 
-    progress("done", 1.0, f"Publicación 2026 completada: {run_id}")
+    if not config.publish_active and historical_path is None:
+        raise RuntimeError("El procesamiento histórico terminó sin una carpeta de resultado")
+    if config.publish_active:
+        result_data_path = config.output_path
+        result_reports_path = reports_path
+    else:
+        assert historical_path is not None
+        result_data_path = historical_path / "data"
+        result_reports_path = historical_path / "reports"
+    completion = "Publicación 2026 completada" if config.publish_active else "Resultado histórico completado"
+    progress("done", 1.0, f"{completion}: {run_id}")
     return {
         **manifest,
-        "output_path": str(config.output_path),
-        "reports_path": str(reports_path),
-        "quality_report_path": str(reports_path / "quality_report.html"),
-        "quality_report_json_path": str(reports_path / "quality_report.json"),
-        "quality_detail_path": str(reports_path / "quality_issues.csv"),
+        "active_published": config.publish_active,
+        "active_output_path": str(config.output_path),
+        "active_reports_path": str(reports_path),
+        "output_path": str(result_data_path),
+        "reports_path": str(result_reports_path),
+        "quality_report_path": str(result_reports_path / "quality_report.html"),
+        "quality_report_json_path": str(result_reports_path / "quality_report.json"),
+        "quality_detail_path": str(result_reports_path / "quality_issues.csv"),
+        "historical_path": str(historical_path) if historical_path is not None else None,
+        "historical_metadata": historical_metadata,
         "project_summary": summary.to_dict(orient="records"),
         "excluded_project_summary": excluded_summary.to_dict(orient="records"),
     }

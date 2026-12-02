@@ -53,7 +53,7 @@ def validate_release(output_path: Path) -> dict[str, object]:
         failures.append("Hay indicadores con más registros independientes que registros incluidos")
     indicator_key = ["scope_type", "scope_id", "event_id", "interval_minutes"]
     if indicators.duplicated(indicator_key).any():
-        failures.append("Hay indicadores duplicados por alcance, evento e intervalo")
+        failures.append("Hay indicadores duplicados por alcance, temporada e intervalo")
     unfiltered = indicators["interval_minutes"].eq(0)
     if not indicators.loc[unfiltered, "independent_records"].eq(indicators.loc[unfiltered, "images"]).all():
         failures.append("El intervalo sin filtro no conserva todos los registros")

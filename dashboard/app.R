@@ -29,14 +29,15 @@ if (length(.dashboard_missing_packages) > 0) {
 
 rm(.dashboard_app_packages, .dashboard_missing_packages)
 
-library(shiny)
-library(shinydashboard)
-library(shinyjs)
-
-library(plotly)
-library(leaflet)
-library(slickR)
-library(DT)
+suppressWarnings(suppressPackageStartupMessages({
+  library(shiny)
+  library(shinydashboard)
+  library(shinyjs)
+  library(plotly)
+  library(leaflet)
+  library(slickR)
+  library(DT)
+}))
 
 # ===============================================================================
 # CONFIGURACIÓN GLOBAL
@@ -88,10 +89,7 @@ if (!nzchar(trimws(.data_path_config))) {
 }
 .data_path_config <- normalizePath(.data_path_config, winslash = "/", mustWork = FALSE)
 
-options(
-  red_otus.data_path = .data_path_config,
-  red_otus.warn_quality = FALSE
-)
+options(red_otus.data_path = .data_path_config)
 
 # Valor de respaldo; se reemplaza automáticamente si los insumos incluyen
 # `initiative_name`, `nombre_iniciativa` o `iniciativa`.
@@ -104,10 +102,9 @@ eventos_disponibles <- obtener_eventos_disponibles()
 
 if (length(eventos_disponibles) == 0) {
   stop("Datos 2026 no encontrados en: ", getOption("red_otus.data_path"), "\n",
-       "Ejecute el procesador mediante processing/launch_gui.bat.")
+       "Ejecute 2_Iniciar_procesamiento.bat desde la raíz del proyecto.")
 }
 
-message("Cargando la publicación 2026 desde: ", getOption("red_otus.data_path"))
 datos_iniciales <- cargar_datos()
 
 if (is.null(datos_iniciales)) {
@@ -149,7 +146,6 @@ if (!is.null(datos_iniciales$manifest$dashboard_title) &&
 }
 
 # Límite jurisdiccional usado en la vista de corporaciones.
-message("🗺️ Cargando shapefile de corporaciones...")
 shapefile_path <- file.path(.dashboard_dir, "spatial", "CAR_MPIO.shp")
 if (file.exists(shapefile_path)) {
   car_shapefile <- sf::st_read(shapefile_path, quiet = TRUE)
@@ -168,6 +164,38 @@ tableSites <- datos_iniciales$tableSites
 projects_data <- datos_iniciales$projects
 deployments_data <- datos_iniciales$deployments
 gold_data <- datos_iniciales$gold
+
+manifest_activo <- datos_iniciales$manifest
+fuente_activa <- manifest_activo$source_archive$file
+if (is.null(fuente_activa) || !nzchar(trimws(as.character(fuente_activa)))) {
+  fuente_activa <- "fuente no registrada"
+}
+proyectos_activos <- suppressWarnings(as.integer(manifest_activo$project_outcome$published))
+if (length(proyectos_activos) != 1 || is.na(proyectos_activos)) {
+  proyectos_activos <- length(unique(projects_data$project_id))
+}
+registros_activos <- suppressWarnings(as.integer(manifest_activo$silver_counts$fact_observation))
+if (length(registros_activos) != 1 || is.na(registros_activos)) {
+  registros_activos <- nrow(iavhdata)
+}
+mensaje_dataset_activo <- sprintf(
+  paste0(
+    "Dashboard Red OTUS listo. Dataset activo: %s · fuente: %s · periodo: %s a %s · ",
+    "%s proyectos · %s registros · ejecución: %s."
+  ),
+  NOMBRE_INICIATIVA,
+  fuente_activa,
+  manifest_activo$start_date,
+  manifest_activo$cutoff_date,
+  format(proyectos_activos, big.mark = ".", decimal.mark = ",", scientific = FALSE),
+  format(registros_activos, big.mark = ".", decimal.mark = ",", scientific = FALSE),
+  manifest_activo$run_id
+)
+message(mensaje_dataset_activo)
+rm(
+  manifest_activo, fuente_activa, proyectos_activos, registros_activos,
+  mensaje_dataset_activo
+)
 
 # Normalizar campos categóricos usados por los filtros.
 if ("subproject_name" %in% names(iavhdata)) {
@@ -207,7 +235,8 @@ if ("subproject_name" %in% names(tableSites) && !("evento_muestreo" %in% names(t
 # PREPARACIÓN DE SELECTORES UI
 # ===============================================================================
 
-# Selector de eventos (períodos de muestreo) - compartido por ambos modos
+# Selector de temporadas de muestreo (subproject_name) - compartido por ambos modos.
+# Los identificadores internos conservan el prefijo "evento" por compatibilidad.
 if ("subproject_name" %in% names(iavhdata)) {
   eventos_unicos <- unique(as.character(iavhdata$subproject_name))
   eventos_unicos <- eventos_unicos[!is.na(eventos_unicos) & eventos_unicos != ""]
@@ -217,8 +246,8 @@ if ("subproject_name" %in% names(iavhdata)) {
 }
 
 eventos_choices <- c(
-  setNames("", "-- Seleccione un evento --"),
-  setNames("TODOS", "Todos los eventos"),
+  setNames("", "-- Seleccione una temporada --"),
+  setNames("TODOS", "Todas las temporadas"),
   setNames(eventos_unicos, eventos_unicos)
 )
 
@@ -289,6 +318,27 @@ if ("row" %in% names(tableSites)) {
 # INTERFAZ DE USUARIO (UI)
 # ===============================================================================
 
+ayuda_dashboard <- function(id, titulo, texto) {
+  panel_id <- paste0("ayuda-", id)
+  tags$span(
+    class = "dashboard-help",
+    tags$button(
+      type = "button",
+      class = "dashboard-help-trigger",
+      popovertarget = panel_id,
+      `aria-label` = paste("Ayuda:", titulo),
+      tags$span(`aria-hidden` = "true", "ℹ️")
+    ),
+    tags$span(
+      id = panel_id,
+      class = "dashboard-help-panel",
+      popover = "auto",
+      tags$strong(titulo),
+      tags$span(texto)
+    )
+  )
+}
+
 body <- dashboardBody(
   # Inicializar shinyjs para control dinámico de UI
   shinyjs::useShinyjs(),
@@ -301,7 +351,7 @@ body <- dashboardBody(
   ),
 
   # ===========================================================================
-  # SECCIÓN 1: ENCABEZADO
+  # Encabezado
   # ===========================================================================
   # Título del reporte y nombre dinámico de la corporación/proyecto seleccionado
   fluidRow(
@@ -326,7 +376,7 @@ body <- dashboardBody(
   ),
 
   # ===========================================================================
-  # SECCIÓN 2: CONTROLES Y METADATOS
+  # Parámetros de visualización
   # ===========================================================================
 
   fluidRow(
@@ -357,7 +407,7 @@ body <- dashboardBody(
         ),
 
         fluidRow(
-          # Selector: Corporación o Proyecto según el modo activo (PRIMERO)
+          # Selector de corporación o proyecto según el modo activo.
           column(4,
             tags$div(
               class = "filter-item",
@@ -407,11 +457,11 @@ body <- dashboardBody(
             )
           ),
 
-          # Selector: Evento de muestreo (SEGUNDO) - compartido por ambos modos
+          # Selector de temporada de muestreo compartido por ambas vistas.
           column(4,
             tags$div(
               class = "filter-item",
-              tags$label(class = "filter-label", `for` = "evento", "Evento de muestreo"),
+              tags$label(class = "filter-label", `for` = "evento", "Temporada de muestreo"),
               selectInput(
                 "evento",
                 NULL,
@@ -421,18 +471,20 @@ body <- dashboardBody(
             )
           ),
 
-          # Selector: Filtro de registros independientes (TERCERO) - compartido
+          # Intervalo entre registros independientes compartido por ambas vistas.
           column(4,
             tags$div(
               class = "filter-item",
-              tags$label(
-                class = "filter-label",
-                `for` = "duplicateInterval",
-                "Intervalo entre registros independientes",
-                tags$span(
-                  class = "info-tooltip",
-                  title = "Elimina detecciones repetidas del mismo taxón en el mismo sitio dentro del intervalo seleccionado. 30 minutos es el estándar ecológico recomendado. Útil para eliminar ráfagas fotográficas y re-visitas cercanas.",
-                  "ℹ️"
+              tags$div(
+                class = "filter-label-row",
+                tags$label(
+                  class = "filter-label",
+                  `for` = "duplicateInterval",
+                  "Intervalo entre registros independientes"
+                ),
+                ayuda_dashboard(
+                  "intervalo", "Intervalo entre registros independientes",
+                  "Elimina detecciones repetidas del mismo taxón en el mismo sitio dentro del intervalo seleccionado. 30 minutos es el estándar ecológico recomendado. Útil para eliminar ráfagas fotográficas y re-visitas cercanas."
                 )
               ),
               selectInput(
@@ -472,7 +524,7 @@ body <- dashboardBody(
   ),
 
   # ===========================================================================
-  # SECCIÓN 3: INDICADORES CLAVE
+  # Indicadores operacionales y de biodiversidad
   # ===========================================================================
   fluidRow(
     column(12,
@@ -510,8 +562,9 @@ body <- dashboardBody(
           class = "download-button-container",
           downloadButton(
             "downloadIndicatorsTable",
-            "Descargar indicadores (CSV)",
-            class = "btn-primary btn-sm"
+            "Descargar indicadores en Excel",
+            class = "btn-primary btn-sm",
+            icon = icon("download")
           ) %>% tagAppendAttributes(disabled = NA)
         )
       )
@@ -519,23 +572,22 @@ body <- dashboardBody(
   ),
 
   # ===========================================================================
-  # SECCIÓN 4: MAPA Y GRÁFICOS DE OPERACIÓN Y BIODIVERSIDAD
-# ===========================================================================
+  # Mapa y gráficos de biodiversidad
+  # ===========================================================================
   fluidRow(
     column(6,
       box(
         width = NULL,
         class = "box-xl graph-panel",
         title = tags$span(
-          "2.1. Mapa de ubicación de cámaras trampa",
-          tags$span(
-            class = "info-tooltip graph-info-tooltip",
-            title = paste(
-              "Muestra la ubicación de las cámaras instaladas para la entidad y el evento seleccionados.",
+          "2.1. Mapa de eventos de muestreo",
+          ayuda_dashboard(
+            "mapa", "Mapa de eventos de muestreo",
+            paste(
+              "Muestra la ubicación de los eventos de muestreo de la entidad y la temporada seleccionadas.",
               "Cada marcador permite consultar proyecto, contacto, imágenes, esfuerzo y riqueza de especies.",
-              "En la vista por corporación, el límite jurisdiccional se dibuja detrás de las cámaras y puede ocultarse desde el control de capas."
-            ),
-            "ℹ️"
+              "En la vista por corporación, el límite jurisdiccional se dibuja detrás de los marcadores y puede ocultarse desde el control de capas."
+            )
           )
         ),
         leafletOutput("map", height = "420px")
@@ -547,15 +599,14 @@ body <- dashboardBody(
         class = "box-xl graph-panel",
         title = tags$span(
           "2.2. Ocupación de especies",
-          tags$span(
-            class = "info-tooltip graph-info-tooltip",
-            title = paste(
-              "Ocupación = cámaras donde se detectó la especie / total de cámaras instaladas en el evento.",
-              "El intervalo temporal puede cambiar las especies del Top 15, pero no el porcentaje de una especie que continúa en la muestra: conservar una detección por cámara mantiene la cámara como ocupada.",
-              "Para un evento se muestra un gráfico de puntos y segmentos; para todos los eventos, una matriz de color con los últimos cinco eventos.",
+          ayuda_dashboard(
+            "ocupacion", "Ocupación de especies",
+            paste(
+              "Ocupación = eventos de muestreo elegibles con detección de la especie / total de eventos de muestreo elegibles en la temporada.",
+              "El intervalo temporal puede cambiar las especies del Top 15, pero no el porcentaje de una especie que continúa en la muestra: conservar una detección en el mismo evento de muestreo mantiene ese evento como positivo.",
+              "Para una temporada se muestra un gráfico de puntos y segmentos; para todas las temporadas, una matriz de color con las cinco temporadas más recientes.",
               "La visualización presenta las 15 especies con más registros independientes, ordenadas de mayor a menor ocupación. Un guion indica que no fue posible calcular el valor."
-            ),
-            "ℹ️"
+            )
           )
         ),
         plotOutput("occupancyPlot", height = "500px")
@@ -571,13 +622,12 @@ body <- dashboardBody(
         class = "box-xl graph-panel",
         title = tags$span(
           "2.3. Patrón de actividad por hora del día",
-          tags$span(
-            class = "info-tooltip graph-info-tooltip",
-            title = paste(
+          ayuda_dashboard(
+            "actividad", "Patrón de actividad por hora del día",
+            paste(
               "Agrupa los registros independientes por hora del día para las especies más detectadas.",
               "Las curvas permiten reconocer las horas con mayor actividad y comparar patrones entre especies."
-            ),
-            "ℹ️"
+            )
           )
         ),
         plotlyOutput("activityPattern")
@@ -589,16 +639,15 @@ body <- dashboardBody(
         class = "box-xl graph-panel",
         title = tags$span(
           "2.4. Diurnalidad de especies",
-          tags$span(
-            class = "info-tooltip graph-info-tooltip",
-            title = paste(
+          ayuda_dashboard(
+            "diurnalidad", "Diurnalidad de especies",
+            paste(
               "Diurnalidad = registros independientes diurnos (06:00–18:00) / registros independientes del día.",
               "La gráfica muestra el promedio de esa proporción diaria para cada especie.",
               "El cálculo utiliza el intervalo de registros independientes aplicado en los filtros.",
-              "Para todos los eventos se utiliza una matriz de color con los últimos cinco eventos y las 15 especies principales, ordenadas de mayor a menor diurnalidad promedio.",
+              "Para todas las temporadas se utiliza una matriz de color con las cinco temporadas más recientes y las 15 especies principales, ordenadas de mayor a menor diurnalidad promedio.",
               "Un guion indica que no fue posible calcular el valor."
-            ),
-            "ℹ️"
+            )
           )
         ),
         plotOutput("diurnalityPlot", height = "500px")
@@ -607,7 +656,7 @@ body <- dashboardBody(
   ),
 
   # ===========================================================================
-  # SECCIÓN 5: TABLA DE ESPECIES
+  # Ranking de especies
   # ===========================================================================
   fluidRow(
     column(12,
@@ -624,8 +673,9 @@ body <- dashboardBody(
           class = "download-button-container",
           downloadButton(
             "downloadSpeciesTable",
-            "Descargar tabla (CSV)",
-            class = "btn-primary btn-sm"
+            "Descargar ranking de especies en Excel",
+            class = "btn-primary btn-sm",
+            icon = icon("download")
           ) %>% tagAppendAttributes(disabled = NA)
         )
       )
@@ -633,7 +683,7 @@ body <- dashboardBody(
   ),
 
   # ===========================================================================
-  # SECCIÓN 6: GALERÍA MULTIMEDIA
+  # Galería de fotografías destacadas
   # ===========================================================================
   fluidRow(
     column(12,
@@ -647,7 +697,7 @@ body <- dashboardBody(
   ),
 
   # ===========================================================================
-  # SECCIÓN 7: EXPORTACIÓN
+  # Exportación de la vista y de los datos de las visualizaciones
   # ===========================================================================
   fluidRow(
     column(12,
@@ -659,7 +709,7 @@ body <- dashboardBody(
           class = "export-buttons-compact",
           actionButton(
             "captureScreen",
-            "Exportar vista como imagen (PNG)",
+            "Exportar vista como imagen PNG",
             class = "btn-export-compact",
             icon = icon("camera"),
             disabled = TRUE,
@@ -667,9 +717,9 @@ body <- dashboardBody(
           ),
           downloadButton(
             "downloadVisualData",
-            "Descargar datos de visualizaciones (Excel)",
+            "Descargar datos de las visualizaciones en Excel",
             class = "btn-export-compact",
-            icon = icon("file-excel")
+            icon = icon("download")
           ) %>% tagAppendAttributes(disabled = NA)
         )
       )
@@ -677,7 +727,7 @@ body <- dashboardBody(
   ),
 
   # ===========================================================================
-  # SECCIÓN 8: CRÉDITOS
+  # Créditos institucionales
   # ===========================================================================
   # Logos de instituciones colaboradoras
   fluidRow(
@@ -712,80 +762,6 @@ body <- dashboardBody(
 
 MAX_FAVORITES <- 40                    # Límite de imágenes en carrusel
 IMG_PATTERN <- "\\.(jpe?g|png)$"        # Formato de archivos válidos
-
-# Informa una sola vez, al iniciar el proceso de R, qué proyectos disponen de
-# fotografías para el carrusel. Este diagnóstico se escribe exclusivamente en
-# la consola y no interrumpe la navegación del dashboard.
-informar_disponibilidad_imagenes <- function() {
-  favorites_root <- file.path(.dashboard_dir, "www", "images", "favorites")
-  inventario <- inventariar_imagenes_proyectos(
-    proyectos = proyectos_df,
-    favorites_root = favorites_root,
-    pattern = IMG_PATTERN
-  )
-
-  if (nrow(inventario) == 0) {
-    message("[Galería] No fue posible construir el inventario de imágenes por proyecto.")
-    return(invisible(NULL))
-  }
-
-  con_imagenes <- inventario[inventario$image_count > 0, , drop = FALSE]
-  sin_imagenes <- inventario[inventario$image_count == 0, , drop = FALSE]
-  total_imagenes <- sum(con_imagenes$image_count)
-  general_count <- length(listar_imagenes_galeria(
-    favorites_root = favorites_root,
-    modo = "proyectos",
-    entidad = "TODOS",
-    pattern = IMG_PATTERN
-  ))
-
-  describir_proyecto <- function(datos, mostrar_cantidad = FALSE) {
-    if (nrow(datos) == 0) return("  - Ninguno")
-
-    vapply(seq_len(nrow(datos)), function(indice) {
-      texto <- paste0(
-        "  - ", datos$project_id[[indice]], " · ",
-        datos$project_short_name[[indice]]
-      )
-      if (mostrar_cantidad) {
-        cantidad <- datos$image_count[[indice]]
-        texto <- paste0(
-          texto, " — ", cantidad,
-          if (identical(as.integer(cantidad), 1L)) " imagen" else " imágenes"
-        )
-      }
-      texto
-    }, character(1))
-  }
-
-  lineas_mensaje <- c(
-    "",
-    "[Galería] Disponibilidad de imágenes destacadas",
-    sprintf(
-      "[Galería] %d de %d proyectos cuentan con imágenes (%d archivos en total).",
-      nrow(con_imagenes), nrow(inventario), total_imagenes
-    ),
-    sprintf(
-      "[Galería] La carpeta General contiene %d imágenes para las vistas consolidadas.",
-      general_count
-    ),
-    sprintf("[Galería] Proyectos sin imágenes disponibles (%d):", nrow(sin_imagenes)),
-    describir_proyecto(sin_imagenes),
-    sprintf("[Galería] Proyectos con imágenes disponibles (%d):", nrow(con_imagenes)),
-    describir_proyecto(con_imagenes, mostrar_cantidad = TRUE),
-    "[Galería] Ruta esperada: dashboard/www/images/favorites/{project_id}"
-  )
-  message(paste(lineas_mensaje, collapse = "\n"))
-
-  invisible(inventario)
-}
-
-tryCatch(
-  informar_disponibilidad_imagenes(),
-  error = function(error) {
-    message("[Galería] No fue posible revisar la disponibilidad de imágenes: ", conditionMessage(error))
-  }
-)
 
 # ===============================================================================
 # LÓGICA DEL SERVIDOR (REACTIVIDAD)
@@ -834,7 +810,7 @@ server <- function(input, output, session) {
   }
 
   evento_descarga <- function() {
-    if (es_seleccion_global_evento(evento_aplicado())) "Todos los eventos" else as.character(evento_aplicado())
+    if (es_seleccion_global_evento(evento_aplicado())) "Todas las temporadas" else as.character(evento_aplicado())
   }
 
   nombre_descarga <- function(seccion, extension) {
@@ -847,93 +823,25 @@ server <- function(input, output, session) {
     )
   }
 
-  rendimiento <- reactiveValues(
-    activo = FALSE,
-    id = 0L,
-    inicio = NULL,
-    cpu_inicio = NULL,
-    memoria_inicio = NA_real_,
-    contexto = NULL,
-    hitos = list(),
-    cierre_programado = FALSE
-  )
-  hitos_requeridos <- c(
-    "indicadores", "ranking", "mapa", "ocupación",
-    "actividad", "diurnalidad", "galería"
-  )
-
-  iniciar_medicion_rendimiento <- function(modo, entidad, evento, intervalo) {
-    gc(verbose = FALSE)
-    isolate({
-      rendimiento$id <- rendimiento$id + 1L
-      rendimiento$activo <- TRUE
-      rendimiento$inicio <- Sys.time()
-      rendimiento$cpu_inicio <- proc.time()
-      rendimiento$memoria_inicio <- memoria_r_mb()
-      rendimiento$contexto <- list(
-        vista = if (identical(modo, "corporaciones")) "Corporaciones" else "Proyectos",
-        entidad = if (es_seleccion_global_entidad(entidad, modo)) etiqueta_todos_entidad(modo) else entidad,
-        evento = if (es_seleccion_global_evento(evento)) "Todos los eventos" else evento,
-        intervalo = configurar_intervalo_independencia(intervalo)$label
-      )
-      rendimiento$hitos <- list()
-      rendimiento$cierre_programado <- FALSE
-    })
+  parametros_descarga <- function(descripcion) {
+    modo <- modo_aplicado()
+    data.frame(
+      Parametro = c(
+        "Producto", "Tipo de vista", "Entidad seleccionada", "Temporada de muestreo",
+        "Intervalo entre registros independientes", "Fecha y hora de generación", "Descripción"
+      ),
+      Valor = c(
+        "Dashboard Red OTUS 2026",
+        if (identical(modo, "corporaciones")) "Corporaciones (CAR)" else "Proyectos",
+        entidad_descarga(),
+        evento_descarga(),
+        configurar_intervalo_independencia(intervalo_aplicado())$label,
+        format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z", tz = "America/Bogota"),
+        descripcion
+      ),
+      stringsAsFactors = FALSE
+    )
   }
-
-  registrar_hito_rendimiento <- function(nombre) {
-    isolate({
-      if (!isTRUE(rendimiento$activo) || nombre %in% names(rendimiento$hitos)) return(invisible(NULL))
-
-      hitos <- rendimiento$hitos
-      hitos[[nombre]] <- as.numeric(difftime(Sys.time(), rendimiento$inicio, units = "secs"))
-      rendimiento$hitos <- hitos
-
-      if (all(hitos_requeridos %in% names(hitos)) && !isTRUE(rendimiento$cierre_programado)) {
-        rendimiento$cierre_programado <- TRUE
-        id_actual <- rendimiento$id
-        session$onFlushed(function() {
-          session$sendCustomMessage("performance-ready-check", list(id = id_actual))
-        }, once = TRUE)
-      }
-    })
-    invisible(NULL)
-  }
-
-  observeEvent(input$performance_client_ready, {
-    isolate({
-      respuesta <- input$performance_client_ready
-      if (!isTRUE(rendimiento$activo) || is.null(respuesta$id) ||
-          as.integer(respuesta$id) != rendimiento$id) {
-        return(invisible(NULL))
-      }
-
-      hitos <- rendimiento$hitos
-      hitos$interfaz <- as.numeric(difftime(Sys.time(), rendimiento$inicio, units = "secs"))
-      rendimiento$hitos <- hitos
-      datos_reporte <- list(
-        observaciones = subRawData(),
-        deployments = subDeploymentsData(),
-        sitios = subSitesData(),
-        ranking = tabla_especies_datos(),
-        indicadores = tabla_indicadores_datos()
-      )
-      resultado <- imprimir_reporte_rendimiento(
-        contexto = rendimiento$contexto,
-        inicio = rendimiento$inicio,
-        cpu_inicio = rendimiento$cpu_inicio,
-        memoria_inicio = rendimiento$memoria_inicio,
-        hitos = rendimiento$hitos,
-        datos = datos_reporte
-      )
-      rendimiento$activo <- FALSE
-      showNotification(
-        sprintf("Vista disponible en %.2f s. Reporte impreso en la consola de R.", resultado$elapsed_seconds),
-        type = "message",
-        duration = 4
-      )
-    })
-  }, ignoreInit = TRUE)
 
   seleccion_filtros_valida <- reactive({
     modo <- input$modo_vista
@@ -947,7 +855,7 @@ server <- function(input, output, session) {
 
     if (!campos_completos) return(FALSE)
 
-    # Una selección solo es válida si la combinación real entidad-evento tiene
+    # Una selección solo es válida si la combinación real entidad-temporada tiene
     # observaciones. Evita aplicar cruces existentes por separado pero vacíos.
     nrow(filtrar_datos_dashboard(
       datos_actuales$iavhdata,
@@ -959,7 +867,7 @@ server <- function(input, output, session) {
   })
 
   # =============================================================================
-  # OBSERVADORES DE EVENTOS UI
+  # OBSERVADORES DE LA SELECCIÓN DE TEMPORADA
   # =============================================================================
 
   # Alternar modo de visualización: reinicia la selección para no mezclar
@@ -976,8 +884,6 @@ server <- function(input, output, session) {
     proyecto_aplicado("")
     intervalo_aplicado(INTERVALO_DEFAULT)
     datos_actuales$datos_filtrados <- FALSE
-    rendimiento$activo <- FALSE
-
     shinyjs::disable("aplicarSeleccion")
     shinyjs::disable("limpiarSeleccion")
     shinyjs::disable("downloadSpeciesTable")
@@ -986,8 +892,8 @@ server <- function(input, output, session) {
     shinyjs::disable("captureScreen")
   }, ignoreInit = TRUE)
 
-  # El catálogo de eventos depende de la entidad activa. Para selecciones
-  # nacionales conserva todos los eventos publicados.
+  # El catálogo de temporadas depende de la entidad activa. Para selecciones
+  # nacionales conserva todas las temporadas publicadas.
   observeEvent(
     list(input$modo_vista, input$corporacion, input$project),
     {
@@ -1004,8 +910,8 @@ server <- function(input, output, session) {
       }
 
       opciones <- c(
-        setNames("", "-- Seleccione un evento --"),
-        if (length(eventos_entidad) > 0) setNames("TODOS", "Todos los eventos"),
+        setNames("", "-- Seleccione una temporada --"),
+        if (length(eventos_entidad) > 0) setNames("TODOS", "Todas las temporadas"),
         setNames(eventos_entidad, eventos_entidad)
       )
       seleccionado <- isolate(input$evento)
@@ -1065,8 +971,6 @@ server <- function(input, output, session) {
     proyecto_aplicado("")
     intervalo_aplicado(INTERVALO_DEFAULT)
     datos_actuales$datos_filtrados <- FALSE
-    rendimiento$activo <- FALSE
-
     shinyjs::disable("aplicarSeleccion")
     shinyjs::disable("limpiarSeleccion")
     shinyjs::disable("downloadSpeciesTable")
@@ -1075,7 +979,7 @@ server <- function(input, output, session) {
     shinyjs::disable("captureScreen")
 
     showNotification(
-      paste0("Selección limpiada. Seleccione ", texto_entidad_articulo(input$modo_vista), " y un evento."),
+      paste0("Selección limpiada. Seleccione ", texto_entidad_articulo(input$modo_vista), " y una temporada."),
       type = "message", duration = 3
     )
   })
@@ -1089,19 +993,12 @@ server <- function(input, output, session) {
       showNotification(
         paste0(
           "Seleccione ", texto_entidad_articulo(modo),
-          ", un evento de muestreo y un intervalo válido antes de aplicar."
+          ", una temporada de muestreo y un intervalo válido antes de aplicar."
         ),
         type = "warning", duration = 4
       )
       return()
     }
-
-    iniciar_medicion_rendimiento(
-      modo = modo,
-      entidad = entidad_valor,
-      evento = input$evento,
-      intervalo = input$duplicateInterval
-    )
 
     modo_aplicado(modo)
     evento_aplicado(input$evento)
@@ -1127,9 +1024,9 @@ server <- function(input, output, session) {
     }
 
     evento_msg <- if (is.null(input$evento) || input$evento == "" || input$evento == "TODOS") {
-      "Todos los eventos"
+      "Todas las temporadas"
     } else {
-      paste0("Evento: ", input$evento)
+      paste0("Temporada: ", input$evento)
     }
 
     showNotification(
@@ -1158,7 +1055,7 @@ server <- function(input, output, session) {
   # Unificados para ambos modos: filtran por Corporacion/departamento (modo
   # "corporaciones") o por project_id (modo "proyectos"), según modo_aplicado().
 
-  # Observaciones filtradas por corporación/proyecto y evento
+  # Observaciones filtradas por corporación/proyecto y temporada
   subRawData <- reactive({
     ejecucion_aplicada()
     evento_actual <- evento_aplicado()
@@ -1218,7 +1115,7 @@ server <- function(input, output, session) {
       columna_corporacion = "departamento"
     )
 
-    # Una selección entidad/evento puede ser válida por separado pero no tener
+    # Una selección entidad/temporada puede ser válida por separado pero no tener
     # intersección. No fabricar una fila de ceros: los outputs deben reconocer
     # correctamente el estado "sin datos".
     if (nrow(datos_sitios) == 0) {
@@ -1233,7 +1130,7 @@ server <- function(input, output, session) {
       },
       "-",
       if (es_seleccion_global_evento(evento_actual)) {
-        "Todos los eventos"
+        "Todas las temporadas"
       } else {
         evento_actual
       }
@@ -1282,10 +1179,9 @@ server <- function(input, output, session) {
 
   # Tabla interactiva de especies
   output$speciesTable <- DT::renderDataTable({
-    on.exit(registrar_hito_rendimiento("ranking"), add = TRUE)
     if (nrow(subRawData()) == 0) {
       return(DT::datatable(
-        data.frame(Mensaje = paste0("Seleccione ", texto_entidad_articulo(input$modo_vista), " y un evento para ver el ranking de especies")),
+        data.frame(Mensaje = paste0("Seleccione ", texto_entidad_articulo(input$modo_vista), " y una temporada para ver el ranking de especies")),
         options = list(dom = 't', ordering = FALSE, searching = FALSE),
         rownames = FALSE,
         selection = 'none'
@@ -1307,8 +1203,8 @@ server <- function(input, output, session) {
       "function(data, type, row, meta) {",
       "  if (data === null || data === undefined || data === '' || isNaN(Number(data))) {",
       "    var columnTitle = (meta.settings.aoColumns[meta.col].sTitle || '').replace(/<[^>]*>/g, '');",
-      "    var message = columnTitle.indexOf('Diurnalidad') === 0 ? 'Sin detecciones en el evento' : 'Revisar fechas de instalación';",
-      "    var detail = columnTitle.indexOf('Diurnalidad') === 0 ? 'La especie no tiene registros independientes en este evento.' : 'Existen detecciones fuera del periodo válido de instalación de la cámara.';",
+      "    var message = columnTitle.indexOf('Diurnalidad') === 0 ? 'Sin detecciones en la temporada' : 'Revisar fechas del evento de muestreo';",
+      "    var detail = columnTitle.indexOf('Diurnalidad') === 0 ? 'La especie no tiene registros independientes en esta temporada.' : 'Existen detecciones fuera del periodo válido del evento de muestreo.';",
       "    if (type === 'display') return '<span class=\"metric-not-calculable\" title=\"' + detail + '\">' + message + '</span>';",
       "    if (type === 'filter') return message;",
       "    return null;",
@@ -1379,30 +1275,33 @@ server <- function(input, output, session) {
     tabla_dt
   })
 
-  # Exportación: Tabla de especies en CSV
+  # Exportación: ranking de especies en Excel
   output$downloadSpeciesTable <- downloadHandler(
     filename = function() {
-      nombre_descarga("Ranking_Especies", "csv")
+      nombre_descarga("Ranking_Especies", "xlsx")
     },
     content = function(file) {
       tabla_datos <- preparar_ranking_para_exportacion(tabla_especies_datos())
       shiny::req(nrow(tabla_datos) > 0)
-      escribir_csv_excel(
-        tabla_datos,
-        archivo = file,
-        sep = ";",
-        dec = ",",
-        na = "Sin información"
+      writeDashboardWorkbook(
+        sheets = list("Ranking" = tabla_datos),
+        file = file,
+        parameters = parametros_descarga(
+          paste(
+            "Ranking taxonómico con número de imágenes, registros independientes y métricas",
+            "de ocupación, frecuencia y diurnalidad por temporada."
+          )
+        )
       )
-    }
+    },
+    contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   )
 
   # Gráfico: Ocupación de especies
   output$occupancyPlot <- renderPlot({
-    on.exit(registrar_hito_rendimiento("ocupación"), add = TRUE)
     if (nrow(subRawData()) == 0) {
       plot.new()
-      text(0.5, 0.5, paste0("Seleccione ", texto_entidad_articulo(modo_aplicado()), "\ny un evento para ver la ocupación de especies"),
+      text(0.5, 0.5, paste0("Seleccione ", texto_entidad_articulo(modo_aplicado()), "\ny una temporada para ver la ocupación de especies"),
            cex = 1.5, col = "#7f8c8d", font = 2)
       return()
     }
@@ -1420,10 +1319,9 @@ server <- function(input, output, session) {
 
   # Gráfico: Diurnalidad de especies
   output$diurnalityPlot <- renderPlot({
-    on.exit(registrar_hito_rendimiento("diurnalidad"), add = TRUE)
     if (nrow(subRawData()) == 0) {
       plot.new()
-      text(0.5, 0.5, paste0("Seleccione ", texto_entidad_articulo(modo_aplicado()), "\ny un evento para ver la diurnalidad de especies"),
+      text(0.5, 0.5, paste0("Seleccione ", texto_entidad_articulo(modo_aplicado()), "\ny una temporada para ver la diurnalidad de especies"),
            cex = 1.5, col = "#7f8c8d", font = 2)
       return()
     }
@@ -1441,12 +1339,11 @@ server <- function(input, output, session) {
 
   # Patrón de actividad interactivo.
   output$activityPattern <- renderPlotly({
-    on.exit(registrar_hito_rendimiento("actividad"), add = TRUE)
     if (nrow(subRawData()) == 0) {
       return(
         plot_ly(type = 'scatter', mode = 'markers') %>%
           layout(
-            title = list(text = paste0("Seleccione ", texto_entidad_articulo(input$modo_vista), " y un evento para ver el patrón de actividad"),
+            title = list(text = paste0("Seleccione ", texto_entidad_articulo(input$modo_vista), " y una temporada para ver el patrón de actividad"),
                         font = list(size = 16, color = "#7f8c8d"))
           )
       )
@@ -1462,7 +1359,7 @@ server <- function(input, output, session) {
         dplyr::group_by(sp_binomial, hour) %>%
         dplyr::summarise(count = sum(count, na.rm = TRUE), .groups = "drop")
 
-      # Suprimir todos los mensajes de Plotly con capture.output anidado
+      # Capturar la salida de consola al construir el gráfico interactivo.
       invisible(capture.output({
         invisible(capture.output({
           resultado <- suppressMessages(suppressWarnings({
@@ -1482,15 +1379,14 @@ server <- function(input, output, session) {
     }
   })
 
-  # Mapa de cámaras.
+  # Mapa de eventos de muestreo (deployments).
   output$map <- renderLeaflet({
-    on.exit(registrar_hito_rendimiento("mapa"), add = TRUE)
     if (nrow(subRawData()) == 0) {
       leaflet() %>%
         addTiles(options = tileOptions(crossOrigin = TRUE)) %>%
         setView(lng = -74.0721, lat = 4.7110, zoom = 5) %>%
         addControl(html = paste0("<div style='background-color: white; padding: 10px; border-radius: 5px;'>
-                          <strong>Seleccione ", texto_entidad_articulo(input$modo_vista), " y un evento para ver las ubicaciones</strong></div>"),
+                          <strong>Seleccione ", texto_entidad_articulo(input$modo_vista), " y una temporada para ver las ubicaciones</strong></div>"),
                    position = "topright")
     } else {
       modo <- modo_aplicado()
@@ -1499,7 +1395,7 @@ server <- function(input, output, session) {
 
       vista_descripcion <- paste(
         if (es_seleccion_global_entidad(entidad_actual, modo)) etiqueta_todos_entidad(modo) else entidad_actual,
-        if (es_seleccion_global_evento(evento_actual)) "(todos los períodos)" else paste0("(período ", evento_actual, ")")
+        if (es_seleccion_global_evento(evento_actual)) "(todas las temporadas)" else paste0("(temporada ", evento_actual, ")")
       )
 
       mapa <- makeMapLeaflet(
@@ -1612,14 +1508,13 @@ server <- function(input, output, session) {
 
   # UI condicional para galería de imágenes
   output$galeria_ui <- renderUI({
-    on.exit(registrar_hito_rendimiento("galería"), add = TRUE)
     if (!datos_actuales$datos_filtrados || nrow(subRawData()) == 0) {
       return(
         tags$div(
           style = "text-align: center; padding: 80px 20px; color: #7f8c8d;",
           tags$p(
             style = "font-size: 16px; margin: 0;",
-            paste0("Seleccione ", texto_entidad_articulo(input$modo_vista), " y un evento para ver las imágenes destacadas")
+            paste0("Seleccione ", texto_entidad_articulo(input$modo_vista), " y una temporada para ver las imágenes destacadas")
           )
         )
       )
@@ -1766,7 +1661,7 @@ server <- function(input, output, session) {
         style = "text-align: center !important; display: inline; color: #7f8c8d;",
         paste0(
           "Por favor seleccione ", texto_entidad_articulo(modo_pendiente),
-          " y un evento para visualizar datos"
+          " y una temporada para visualizar datos"
         )
       ))
     }
@@ -1800,9 +1695,9 @@ server <- function(input, output, session) {
       }
     }
 
-    # Identificador del evento aplicado.
+    # Identificador de la temporada aplicada.
     titulo_evento <- if (is.null(evento_actual) || evento_actual == "" || evento_actual == "TODOS") {
-      "Todos los eventos"
+      "Todas las temporadas"
     } else {
       evento_actual
     }
@@ -1826,7 +1721,7 @@ server <- function(input, output, session) {
   # =============================================================================
   # INDICADORES
   # =============================================================================
-  # Indicadores por evento y consolidado.
+  # Indicadores por temporada y consolidado.
 
   output$indicadores_table_ui <- renderUI({
     tagList(
@@ -1857,7 +1752,6 @@ server <- function(input, output, session) {
 
   # Tabla DT con indicadores por período
   output$indicadores_consolidado_table <- DT::renderDataTable({
-    on.exit(registrar_hito_rendimiento("indicadores"), add = TRUE)
     evento_actual <- evento_aplicado()
     modo <- modo_aplicado()
     entidad_actual <- if (identical(modo, "corporaciones")) corporacion_aplicada() else proyecto_aplicado()
@@ -1866,7 +1760,7 @@ server <- function(input, output, session) {
     if (is.null(evento_actual) || is.null(entidad_actual) ||
         (evento_actual == "" && entidad_actual == "")) {
       mensaje_df <- data.frame(
-        Mensaje = paste0("Seleccione ", texto_entidad_articulo(modo), " y un evento para ver los indicadores consolidados")
+        Mensaje = paste0("Seleccione ", texto_entidad_articulo(modo), " y una temporada para ver los indicadores consolidados")
       )
       return(DT::datatable(
         mensaje_df,
@@ -1887,12 +1781,12 @@ server <- function(input, output, session) {
     # Detectar si solo hay 1 período (sin fila CONSOLIDADO)
     num_filas <- nrow(tabla_periodos)
 
-    # Un evento: indicadores en una sola fila.
+    # Una temporada: indicadores en una sola fila.
     if (num_filas == 1 && !es_seleccion_global_evento(evento_actual)) {
-      # Eliminar columna Periodo para vista de evento específico
+      # Eliminar columna Periodo para la vista de una temporada específica
       tabla_sin_periodo <- tabla_periodos %>% dplyr::select(-Periodo)
       names(tabla_sin_periodo) <- c(
-        "Imágenes", "Registros independientes", "Cámaras", "Trampas/noche", "Especies", "Mamíferos",
+        "Imágenes", "Registros independientes", "Eventos de muestreo", "Trampas/noche", "Especies", "Mamíferos",
         "Aves", "Hill 1", "Hill 2", "Hill 3"
       )
 
@@ -1923,16 +1817,18 @@ server <- function(input, output, session) {
         DT::formatCurrency(1:7,
                            currency = "",
                            digits = 0,
-                           mark = ",") %>%
+                           mark = ".",
+                           dec.mark = ",") %>%
         DT::formatRound(8:10,
                         digits = 2,
-                        mark = ","))
+                        mark = ".",
+                        dec.mark = ","))
     }
 
-    # Todos los eventos: detalle por periodo y consolidado.
+    # Todas las temporadas: detalle por temporada y consolidado.
     tabla_periodos_vista <- tabla_periodos
     names(tabla_periodos_vista) <- c(
-      "Evento", "Imágenes", "Registros independientes", "Cámaras", "Trampas/noche", "Especies",
+      "Temporada", "Imágenes", "Registros independientes", "Eventos de muestreo", "Trampas/noche", "Especies",
       "Mamíferos", "Aves", "Hill 1", "Hill 2", "Hill 3"
     )
     DT::datatable(
@@ -1950,12 +1846,13 @@ server <- function(input, output, session) {
         columnDefs = list(
           list(className = 'dt-center', targets = 1:10),
           list(className = 'dt-left', targets = 0),
-          list(width = '12%', targets = 0),
-          list(width = '8.8%', targets = 1:10)
+          list(width = '11%', targets = 0),
+          list(width = '12%', targets = 3),
+          list(width = '8.55%', targets = c(1:2, 4:10))
         ),
         language = list(
           emptyTable = "No hay datos disponibles",
-          zeroRecords = "No se encontraron eventos"
+          zeroRecords = "No se encontraron temporadas"
         )
       ),
       rownames = FALSE,
@@ -1972,28 +1869,31 @@ server <- function(input, output, session) {
       DT::formatCurrency(2:8,
                          currency = "",
                          digits = 0,
-                         mark = ",") %>%
+                         mark = ".",
+                         dec.mark = ",") %>%
       DT::formatRound(9:11,
                       digits = 2,
-                      mark = ",")
+                      mark = ".",
+                      dec.mark = ",")
   })
 
   output$downloadIndicatorsTable <- downloadHandler(
     filename = function() {
-      nombre_descarga("Indicadores", "csv")
+      nombre_descarga("Indicadores", "xlsx")
     },
     content = function(file) {
       tabla_exportar <- tabla_indicadores_datos()
       shiny::req(!is.null(tabla_exportar), nrow(tabla_exportar) > 0)
-      names(tabla_exportar)[names(tabla_exportar) == "Periodo"] <- "Evento"
-      escribir_csv_excel(
-        tabla_exportar,
-        archivo = file,
-        sep = ",",
-        dec = ".",
-        na = ""
+      names(tabla_exportar)[c(1L, 4L)] <- c("Temporada", "Eventos de muestreo")
+      writeDashboardWorkbook(
+        sheets = list("Indicadores" = tabla_exportar),
+        file = file,
+        parameters = parametros_descarga(
+          "Indicadores operacionales y de biodiversidad para la selección aplicada en el dashboard."
+        )
       )
-    }
+    },
+    contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   )
 
   # Datos consolidados de las cuatro visualizaciones. Cada reactivo reutiliza
@@ -2013,11 +1913,11 @@ server <- function(input, output, session) {
       dplyr::transmute(
         Ranking = as.integer(Ranking),
         Especie = as.character(Especie),
-        Evento = as.character(Evento),
+        Temporada = as.character(Evento),
         Valor = as.numeric(Valor),
         Estado = as.character(Estado)
       ) %>%
-      dplyr::arrange(Ranking, dplyr::desc(Evento))
+      dplyr::arrange(Ranking, dplyr::desc(Temporada))
   }
 
   datos_actividad_exportacion <- reactive({
@@ -2033,12 +1933,12 @@ server <- function(input, output, session) {
     datos %>%
       dplyr::transmute(
         Especie = as.character(sp_binomial),
-        Evento = as.character(subproject_name),
+        Temporada = as.character(subproject_name),
         Hora = as.integer(hour),
         Registros_independientes = as.integer(count),
         Ranking = as.integer(ranking)
       ) %>%
-      dplyr::arrange(Ranking, Especie, Evento, Hora)
+      dplyr::arrange(Ranking, Especie, Temporada, Hora)
   })
 
   datos_mapa_exportacion <- reactive({
@@ -2049,8 +1949,8 @@ server <- function(input, output, session) {
       dplyr::transmute(
         Proyecto_ID = as.character(project_id),
         Proyecto = as.character(project_short_name),
-        Evento = as.character(subproject_name),
-        Camara = as.character(site_name),
+        Temporada = as.character(subproject_name),
+        `ID del evento de muestreo` = as.character(site_name),
         Corporacion = as.character(departamento),
         Administrador = as.character(project_admin),
         Email = as.character(project_admin_email),
@@ -2062,7 +1962,7 @@ server <- function(input, output, session) {
         Mamiferos = as.integer(ospMamiferos),
         Aves = as.integer(ospAves)
       ) %>%
-      dplyr::arrange(Evento, Proyecto_ID, Camara)
+      dplyr::arrange(Temporada, Proyecto_ID, `ID del evento de muestreo`)
   })
 
   output$downloadVisualData <- downloadHandler(
@@ -2076,8 +1976,15 @@ server <- function(input, output, session) {
         "Patron actividad" = datos_actividad_exportacion(),
         "Diurnalidad" = datos_metrica_exportacion("diurnalidad")
       )
-      writeVisualizationWorkbook(hojas, file)
-    }
+      writeVisualizationWorkbook(
+        hojas,
+        file,
+        parameters = parametros_descarga(
+          "Datos que sustentan el mapa y las visualizaciones de ocupación, actividad horaria y diurnalidad."
+        )
+      )
+    },
+    contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   )
 
   # =============================================================================
@@ -2109,18 +2016,6 @@ server <- function(input, output, session) {
 # ===============================================================================
 
 js_capture <- "
-Shiny.addCustomMessageHandler('performance-ready-check', function(message) {
-  window.requestAnimationFrame(function() {
-    window.requestAnimationFrame(function() {
-      Shiny.setInputValue(
-        'performance_client_ready',
-        {id: message.id, timestamp: Date.now()},
-        {priority: 'event'}
-      );
-    });
-  });
-});
-
 var dashboardCaptureInProgress = false;
 
 function collectLeafletLayouts() {
@@ -2309,7 +2204,7 @@ window.captureDashboardFromButton = function() {
   var eventInput = document.getElementById('evento');
   var intervalInput = document.getElementById('duplicateInterval');
   var entity = safePart(selectedText(entityInput, 'Entidad'), 'Entidad');
-  var eventName = safePart(selectedText(eventInput, 'Evento'), 'Evento');
+  var eventName = safePart(selectedText(eventInput, 'Temporada'), 'Temporada');
   var intervalName = safePart(intervalInput && intervalInput.value, 'intervalo');
   var now = new Date();
   var stamp = String(now.getDate()).padStart(2, '0') + '_' +
