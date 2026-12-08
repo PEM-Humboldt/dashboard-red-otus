@@ -480,6 +480,10 @@ permanece estable entre intervalos. **Registros independientes** muestra los
 registros conservados por la regla temporal seleccionada. Los números de Hill
 se calculan a partir de estos registros independientes.
 
+**Trampas/noche** suma las noches transcurridas entre las fechas efectivas
+de inicio y fin de cada despliegue de la selección. Por ejemplo, un despliegue
+del 1 al 5 de mayo aporta cuatro trampas/noche.
+
 Los tres botones de descarga de datos generan archivos `.xlsx`: indicadores,
 ranking de especies y datos de las visualizaciones. Conservan los campos
 numéricos como números para su análisis en Excel. El libro del ranking incluye

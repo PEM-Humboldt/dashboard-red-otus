@@ -484,7 +484,11 @@ body <- dashboardBody(
                 ),
                 ayuda_dashboard(
                   "intervalo", "Intervalo entre registros independientes",
-                  "Elimina detecciones repetidas del mismo taxón en el mismo sitio dentro del intervalo seleccionado. 30 minutos es el estándar ecológico recomendado. Útil para eliminar ráfagas fotográficas y re-visitas cercanas."
+                  paste(
+                    "Define el tiempo mínimo que debe transcurrir entre registros de una misma especie en un mismo sitio para considerarlos eventos independientes.",
+                    "Los registros dentro del intervalo seleccionado se agrupan como una sola detección, lo que ayuda a evitar el conteo repetido de fotografías o detecciones cercanas.",
+                    "El intervalo de 30 minutos es una opción frecuente."
+                  )
                 )
               ),
               selectInput(
@@ -580,13 +584,13 @@ body <- dashboardBody(
         width = NULL,
         class = "box-xl graph-panel",
         title = tags$span(
-          "2.1. Mapa de eventos de muestreo",
+          "2.1. Mapa de sitios de muestreo",
           ayuda_dashboard(
-            "mapa", "Mapa de eventos de muestreo",
+            "mapa", "Mapa de sitios de muestreo",
             paste(
-              "Muestra la ubicación de los eventos de muestreo de la entidad y la temporada seleccionadas.",
-              "Cada marcador permite consultar proyecto, contacto, imágenes, esfuerzo y riqueza de especies.",
-              "En la vista por corporación, el límite jurisdiccional se dibuja detrás de los marcadores y puede ocultarse desde el control de capas."
+              "Muestra la ubicación de los sitios de muestreo.",
+              "Cada marcador permite consultar información del proyecto, contacto, imágenes, esfuerzo de muestreo y riqueza de especies registradas.",
+              "En la vista por corporación, el límite de su jurisdicción se muestra detrás de los marcadores y puede ocultarse desde el control de capas."
             )
           )
         ),
@@ -602,10 +606,11 @@ body <- dashboardBody(
           ayuda_dashboard(
             "ocupacion", "Ocupación de especies",
             paste(
-              "Ocupación = eventos de muestreo elegibles con detección de la especie / total de eventos de muestreo elegibles en la temporada.",
-              "El intervalo temporal puede cambiar las especies del Top 15, pero no el porcentaje de una especie que continúa en la muestra: conservar una detección en el mismo evento de muestreo mantiene ese evento como positivo.",
-              "Para una temporada se muestra un gráfico de puntos y segmentos; para todas las temporadas, una matriz de color con las cinco temporadas más recientes.",
-              "La visualización presenta las 15 especies con más registros independientes, ordenadas de mayor a menor ocupación. Un guion indica que no fue posible calcular el valor."
+              "Representa el porcentaje de sitios de muestreo en los que se registró cada especie, con respecto al total de sitios muestreados durante la temporada.",
+              "Este indicador ofrece una aproximación a la ocupación espacial observada, pero puede subestimar la ocupación real, ya que la probabilidad de detección no es del 100 %.",
+              "Para una temporada se muestra un gráfico de barras; para todas las temporadas, una matriz de color con las cinco temporadas más recientes.",
+              "Se presentan las 15 especies con mayor número de registros independientes, ordenadas de mayor a menor ocupación observada.",
+              "Un guion indica que no fue posible calcular el valor."
             )
           )
         ),
@@ -625,8 +630,9 @@ body <- dashboardBody(
           ayuda_dashboard(
             "actividad", "Patrón de actividad por hora del día",
             paste(
-              "Agrupa los registros independientes por hora del día para las especies más detectadas.",
-              "Las curvas permiten reconocer las horas con mayor actividad y comparar patrones entre especies."
+              "Agrupa los registros de cada especie según la hora del día en que fueron obtenidos.",
+              "Las curvas muestran cómo se distribuyen los registros a lo largo de las 24 horas y permiten identificar los horarios con mayor frecuencia de detecciones y comparar los patrones temporales entre especies.",
+              "Estos patrones reflejan la actividad registrada por las cámaras y pueden estar influenciados por la probabilidad de detección."
             )
           )
         ),
@@ -642,10 +648,9 @@ body <- dashboardBody(
           ayuda_dashboard(
             "diurnalidad", "Diurnalidad de especies",
             paste(
-              "Diurnalidad = registros independientes diurnos (06:00–18:00) / registros independientes del día.",
-              "La gráfica muestra el promedio de esa proporción diaria para cada especie.",
-              "El cálculo utiliza el intervalo de registros independientes aplicado en los filtros.",
-              "Para todas las temporadas se utiliza una matriz de color con las cinco temporadas más recientes y las 15 especies principales, ordenadas de mayor a menor diurnalidad promedio.",
+              "Representa el porcentaje de registros independientes de cada especie que se obtienen durante el periodo diurno (06:00 a. m. a 06:00 p. m.), en relación con el total de registros del día.",
+              "La gráfica muestra el promedio de esta proporción diaria: los valores cercanos al 100 % indican una mayor proporción de registros durante el día, mientras que los cercanos al 0 % indican una mayor proporción durante la noche.",
+              "Para una temporada se muestra un gráfico de barras; para todas las temporadas, una matriz de color con las cinco temporadas más recientes y las 15 especies principales, ordenadas de mayor a menor diurnalidad promedio.",
               "Un guion indica que no fue posible calcular el valor."
             )
           )
@@ -1954,10 +1959,8 @@ server <- function(input, output, session) {
         Corporacion = as.character(departamento),
         Administrador = as.character(project_admin),
         Email = as.character(project_admin_email),
-        Latitud = as.numeric(lat),
-        Longitud = as.numeric(lon),
         Imagenes = as.integer(n),
-        Dias_camara = as.numeric(effort),
+        `Trampas/noche` = as.numeric(effort),
         Especies = as.integer(ospTot),
         Mamiferos = as.integer(ospMamiferos),
         Aves = as.integer(ospAves)

@@ -138,7 +138,6 @@ writeDashboardWorkbook <- function(sheets, file, parameters = NULL) {
   percent_style <- openxlsx::createStyle(numFmt = "0.00\\ %")
   integer_style <- openxlsx::createStyle(numFmt = "#,##0")
   decimal_style <- openxlsx::createStyle(numFmt = "#,##0.00")
-  coordinate_style <- openxlsx::createStyle(numFmt = "0.000000")
   datetime_style <- openxlsx::createStyle(numFmt = "yyyy-mm-dd hh:mm:ss")
   body_style <- openxlsx::createStyle(fontName = "Arial", fontSize = 10)
   header_style <- openxlsx::createStyle(
@@ -214,18 +213,17 @@ writeDashboardWorkbook <- function(sheets, file, parameters = NULL) {
           names(sheet_data)
         )
     ]
-    # Trampas/noche y días-cámara son conteos de días: se presentan como enteros.
+    # El esfuerzo en trampas/noche se presenta como un conteo entero.
     integer_columns <- union(
       integer_columns,
-      grep("^(Trampas/noche|D[ií]as_c[aá]mara)$", names(sheet_data), value = TRUE)
+      intersect("Trampas/noche", names(sheet_data))
     )
     decimal_columns <- grep(
       "^(Hill [123])$",
       names(sheet_data), value = TRUE
     )
-    coordinate_columns <- intersect(c("Latitud", "Longitud"), names(sheet_data))
     integer_columns <- setdiff(integer_columns, percentage_columns)
-    decimal_columns <- setdiff(decimal_columns, c(percentage_columns, integer_columns, coordinate_columns))
+    decimal_columns <- setdiff(decimal_columns, c(percentage_columns, integer_columns))
 
     if (length(percentage_columns) > 0 && nrow(sheet_data) > 0) {
       openxlsx::addStyle(
@@ -245,13 +243,6 @@ writeDashboardWorkbook <- function(sheets, file, parameters = NULL) {
       openxlsx::addStyle(
         workbook, sheet_name, decimal_style,
         rows = 2:(nrow(sheet_data) + 1), cols = match(decimal_columns, names(sheet_data)),
-        gridExpand = TRUE, stack = TRUE
-      )
-    }
-    if (length(coordinate_columns) > 0 && nrow(sheet_data) > 0) {
-      openxlsx::addStyle(
-        workbook, sheet_name, coordinate_style,
-        rows = 2:(nrow(sheet_data) + 1), cols = match(coordinate_columns, names(sheet_data)),
         gridExpand = TRUE, stack = TRUE
       )
     }
@@ -551,7 +542,7 @@ consolidar_estadisticas_sitios <- function(tableSites, nombre_proyecto) {
   #' @return DataFrame con fila única de totales consolidados
   #'
   #' @details
-  #' Suma imágenes, eventos de muestreo, días-cámara y conteos de especies de
+  #' Suma imágenes, eventos de muestreo, trampas/noche y conteos de especies de
   #' cada sitio. Incluye sitios con cero imágenes porque aportan al esfuerzo.
   #' Los conteos de especies se suman por sitio. La riqueza única de la selección
   #' se obtiene de los indicadores Gold.
@@ -1034,10 +1025,12 @@ makeMapLeaflet <- function(data, selected_sites, bounds, input_site, mode = "pro
         osp_total <- ifelse(is.na(data_valid$ospTot[i]), 0, as.numeric(data_valid$ospTot[i]))
         osp_mamiferos <- ifelse(is.na(data_valid$ospMamiferos[i]), 0, as.numeric(data_valid$ospMamiferos[i]))
         osp_aves <- ifelse(is.na(data_valid$ospAves[i]), 0, as.numeric(data_valid$ospAves[i]))
-        lat_value <- as.numeric(data_valid$lat[i])
-        lon_value <- as.numeric(data_valid$lon[i])
         
-        capture_rate <- ifelse(effort > 0, round(n_images / effort, 2), 0)
+        capture_rate <- if (effort > 0) {
+            paste(formato_decimal(n_images / effort), "img/noche")
+        } else {
+            "—"
+        }
         labels[i] <- paste0(
             "<strong>", site_name, "</strong><br>",
             "Proyecto: ", project_name
@@ -1081,12 +1074,12 @@ makeMapLeaflet <- function(data, selected_sites, bounds, input_site, mode = "pro
             "<span style='font-weight: bold; color: #2c3e50;'>", formato_entero(n_images), "</span>",
             "</div>",
             "<div style='display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px;'>",
-            "<span style='color: #666;'>Días-cámara:</span>",
+            "<span style='color: #666;'>Trampas/noche:</span>",
             "<span style='font-weight: bold; color: #2c3e50;'>", formato_entero(effort), "</span>",
             "</div>",
             "<div style='display: flex; justify-content: space-between; font-size: 12px;'>",
             "<span style='color: #666;'>Tasa de captura:</span>",
-            "<span style='font-weight: bold; color: #27ae60;'>", formato_decimal(capture_rate), " img/día</span>",
+            "<span style='font-weight: bold; color: #27ae60;'>", capture_rate, "</span>",
             "</div>",
             "</div>",
             
@@ -1107,11 +1100,6 @@ makeMapLeaflet <- function(data, selected_sites, bounds, input_site, mode = "pro
             "<span style='color: #666;'>🦜 Aves:</span>",
             "<span style='font-weight: bold; color: #3498db;'>", osp_aves, "</span>",
             "</div>",
-            "</div>",
-            
-            "<div style='margin-top: 10px; padding-top: 8px; border-top: 1px solid #e0e0e0; ",
-            "font-size: 10px; color: #999; text-align: center;'>",
-            "Lat: ", round(lat_value, 5), " | Lon: ", round(lon_value, 5),
             "</div>",
             
             "</div>"

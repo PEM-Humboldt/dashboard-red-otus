@@ -339,7 +339,10 @@ def _build_silver(
     deployments["effective_end_date"] = deployments["declared_end_date"].fillna(deployments["observed_max_date"])
     deployments["effective_start_date"] = deployments["effective_start_date"].clip(lower=start)
     deployments["effective_end_date"] = deployments["effective_end_date"].clip(upper=cutoff)
-    deployments["deployment_days"] = (deployments["effective_end_date"] - deployments["effective_start_date"]).dt.days.add(1).clip(lower=0)
+    # El esfuerzo cuenta las noches transcurridas entre las fechas efectivas.
+    deployments["deployment_days"] = (
+        deployments["effective_end_date"] - deployments["effective_start_date"]
+    ).dt.days.clip(lower=0)
     deployments["deployment_key"] = (
         deployments["project_id"].astype(str) + "||" + deployments["subproject_name"].astype(str)
         + "||" + deployments["deployment_id"].astype(str)

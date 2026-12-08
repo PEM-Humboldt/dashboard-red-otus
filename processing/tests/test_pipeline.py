@@ -262,11 +262,15 @@ class PublicationTests(unittest.TestCase):
                 [{
                     "project_id": "1", "deployment_id": "A", "placename": "Sitio",
                     "longitude": -74.0, "latitude": 4.0, "start_date": "2025-01-01",
-                    "end_date": "2025-01-20", "subproject_name": "2025_1",
+                    "end_date": "2025-01-15", "subproject_name": "2025_1",
                 }, {
                     "project_id": "1", "deployment_id": "B", "placename": "Sitio sin evento",
                     "longitude": -74.1, "latitude": 4.1, "start_date": "2025-01-01",
                     "end_date": "2025-01-20", "subproject_name": "",
+                }, {
+                    "project_id": "1", "deployment_id": "C", "placename": "Sitio con inicio y fin el mismo día",
+                    "longitude": -74.2, "latitude": 4.2, "start_date": "2025-01-10",
+                    "end_date": "2025-01-10", "subproject_name": "2025_1",
                 }]
             ).to_csv(raw / "deployments.csv", index=False)
             pd.DataFrame(
@@ -332,6 +336,8 @@ class PublicationTests(unittest.TestCase):
             metrics = pd.read_parquet(output / "dashboard_outputs" / "species_metrics.parquet")
             indicators = pd.read_parquet(output / "dashboard_outputs" / "indicator_summary.parquet")
             projects = pd.read_parquet(output / "validated_data" / "dim_project.parquet")
+            deployments = pd.read_parquet(output / "validated_data" / "dim_deployment.parquet")
+            map_rows = pd.read_parquet(output / "dashboard_outputs" / "map_deployment.parquet")
             row = metrics[
                 (metrics["scope_type"] == "project")
                 & (metrics["scope_id"] == "1")
@@ -339,9 +345,9 @@ class PublicationTests(unittest.TestCase):
                 & (metrics["interval_minutes"] == 30)
             ].iloc[0]
             self.assertEqual(result["status"], "approved")
-            self.assertAlmostEqual(row["occupancy"], 1.0)
-            # El despliegue cubre 20 días: con ocasiones semanales existen
-            # tres ocasiones disponibles y detecciones en dos de ellas.
+            self.assertAlmostEqual(row["occupancy"], 0.5)
+            # A aporta 14 noches. Para frecuencia, los 15 días del intervalo
+            # abarcan tres ocasiones, con detecciones en dos.
             self.assertEqual(int(row["total_occasions"]), 3)
             self.assertEqual(int(row["detected_occasions"]), 2)
             self.assertAlmostEqual(row["frequency"], 2 / 3)
@@ -356,6 +362,10 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(int(indicator_rows.loc[0, "images"]), 3)
             self.assertEqual(int(indicator_rows.loc[0, "independent_records"]), 3)
             self.assertEqual(int(indicator_rows.loc[30, "independent_records"]), 2)
+            expected_effort = {"A": 14, "C": 0}
+            self.assertEqual(deployments.set_index("deployment_id")["deployment_days"].to_dict(), expected_effort)
+            self.assertEqual(map_rows.set_index("deployment_id")["deployment_days"].to_dict(), expected_effort)
+            self.assertEqual(set(indicator_rows["camera_days"]), {14.0})
             self.assertTrue((reports / "quality_report.json").exists())
             self.assertTrue((reports / "quality_report.html").exists())
             self.assertTrue((reports / "quality_issues.csv").exists())

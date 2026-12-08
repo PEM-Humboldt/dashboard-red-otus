@@ -77,7 +77,7 @@ Una fila por evento de muestreo (deployment).
 | Ubicación | `placename`, `longitude`, `latitude`, `Corporacion` | Información espacial. |
 | Periodo declarado | `start_date`, `end_date` | Fechas recibidas en el archivo fuente. |
 | Periodo observado | `observed_min_date`, `observed_max_date` | Extremos encontrados en observaciones. |
-| Periodo efectivo | `effective_start_date`, `effective_end_date`, `deployment_days` | Periodo utilizado en cálculos. |
+| Periodo efectivo | `effective_start_date`, `effective_end_date`, `deployment_days` | Fechas efectivas y número de noches transcurridas entre ambas. |
 | Cámara | `camera_id`, `camera_name`, `camera_functioning` | Información del equipo. |
 | Trazabilidad | `source_file`, `source_row` | Ubicación en el archivo de origen. |
 
@@ -156,7 +156,7 @@ Una fila por alcance, temporada e intervalo de independencia.
 | `images` | Registros válidos incluidos antes del filtro de independencia. |
 | `independent_records` | Registros independientes conservados para el intervalo. |
 | `cameras` | Eventos de muestreo considerados. |
-| `camera_days` | Suma de días efectivos de instalación, presentada como Trampas/noche. |
+| `camera_days` | Suma de las noches de los despliegues incluidos, presentada como Trampas/noche. |
 | `species` | Riqueza de especies. |
 | `mammals` | Riqueza de mamíferos. |
 | `birds` | Riqueza de aves. |
@@ -202,6 +202,14 @@ Incluye `project_id`, `deployment_id`, `deployment_key`, `subproject_name`,
 `project_admin_email`.
 
 ## 5. Definición de métricas
+
+### Esfuerzo de muestreo
+
+El esfuerzo por despliegue es la fecha final efectiva menos la fecha inicial
+efectiva, en días, expresada como trampas/noche. Un despliegue que empieza y
+termina en la misma fecha aporta cero noches. El indicador suma el esfuerzo de
+los despliegues de la selección y conserva el mismo valor entre intervalos de
+registros independientes.
 
 ### Registros independientes
 
