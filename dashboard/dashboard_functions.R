@@ -188,10 +188,7 @@ writeDashboardWorkbook <- function(sheets, file, parameters = NULL) {
       tableStyle = "TableStyleMedium2", withFilter = TRUE
     )
     openxlsx::freezePane(workbook, sheet_name, firstRow = TRUE)
-    openxlsx::setColWidths(
-      workbook, sheet_name, cols = seq_along(sheet_data),
-      widths = anchos_columnas_excel(sheet_data)
-    )
+    column_widths <- anchos_columnas_excel(sheet_data)
     openxlsx::addStyle(
       workbook, sheet_name, body_style,
       rows = 2:(nrow(sheet_data) + 1), cols = seq_along(sheet_data),
@@ -224,6 +221,24 @@ writeDashboardWorkbook <- function(sheets, file, parameters = NULL) {
     )
     integer_columns <- setdiff(integer_columns, percentage_columns)
     decimal_columns <- setdiff(decimal_columns, c(percentage_columns, integer_columns))
+
+    for (column in match(percentage_columns, names(sheet_data))) {
+      values <- sheet_data[[column]]
+      if (!is.numeric(values)) next
+      missing_rows <- which(!is.finite(values))
+      if (length(missing_rows) > 0) {
+        column_widths[column] <- max(column_widths[column], nchar("No disponible") + 2)
+        for (row in missing_rows) {
+          openxlsx::writeData(
+            workbook, sheet_name, "No disponible", startRow = row + 1L,
+            startCol = column, colNames = FALSE
+          )
+        }
+      }
+    }
+    openxlsx::setColWidths(
+      workbook, sheet_name, cols = seq_along(sheet_data), widths = column_widths
+    )
 
     if (length(percentage_columns) > 0 && nrow(sheet_data) > 0) {
       openxlsx::addStyle(
@@ -460,7 +475,7 @@ componente_nombre_archivo <- function(valor, valor_global) {
 preparar_ranking_para_exportacion <- function(datos) {
   #' Conserva las métricas como valores numéricos aptos para análisis.
   #'
-  #' Los valores no finitos se exportan como celdas vacías.
+  #' El libro identifica los valores no finitos como «No disponible».
   resultado <- datos
   columnas_metricas <- grep(
     "^(Ocupación|Ocupacion|Frecuencia|Diurnalidad) ",
@@ -683,7 +698,7 @@ prepareSpeciesMetricData <- function(
         pmin(pmax(Valor, 0), 1)
       ),
       Valor_grafico = dplyr::coalesce(Valor, 0),
-      Estado = dplyr::if_else(Sin_detecciones, "Sin detecciones", "Valor calculado")
+      Estado = dplyr::if_else(Sin_detecciones, "No disponible", "Valor calculado")
     )
 
   # La selección sigue correspondiendo a las especies con más registros

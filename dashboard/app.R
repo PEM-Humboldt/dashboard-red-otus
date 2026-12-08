@@ -1206,13 +1206,8 @@ server <- function(input, output, session) {
     porcentaje_targets <- as.integer(match(columnas_porcentaje, names(tabla_datos)) - 1L)
     porcentaje_renderer <- DT::JS(
       "function(data, type, row, meta) {",
-      "  if (data === null || data === undefined || data === '' || isNaN(Number(data))) {",
-      "    var columnTitle = (meta.settings.aoColumns[meta.col].sTitle || '').replace(/<[^>]*>/g, '');",
-      "    var message = columnTitle.indexOf('Diurnalidad') === 0 ? 'Sin detecciones en la temporada' : 'Revisar fechas del evento de muestreo';",
-      "    var detail = columnTitle.indexOf('Diurnalidad') === 0 ? 'La especie no tiene registros independientes en esta temporada.' : 'Existen detecciones fuera del periodo válido del evento de muestreo.';",
-      "    if (type === 'display') return '<span class=\"metric-not-calculable\" title=\"' + detail + '\">' + message + '</span>';",
-      "    if (type === 'filter') return message;",
-      "    return null;",
+      "  if (data === null || data === undefined || String(data).trim() === '' || !Number.isFinite(Number(data))) {",
+      "    return (type === 'display' || type === 'filter') ? 'No disponible' : null;",
       "  }",
       "  var value = Number(data);",
       "  if (type === 'display' || type === 'filter') {",
